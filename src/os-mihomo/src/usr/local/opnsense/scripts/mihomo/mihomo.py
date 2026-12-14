@@ -48,7 +48,8 @@ BACKUP_KEYS = ('subscription_url', 'secret', 'device', 'service_enabled', 'trans
                'dns_scope', 'dns_override', 'ipv6', 'geo_source', 'dns_default', 'dns_nameserver',
                'dns_proxy_nameserver',
                'device_mode', 'device_list', 'capture_interfaces', 'controller', 'tcp_redirect',
-               'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group')
+               'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group',
+               'dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap')
 BACKUP_WARNING = 'The operation completed, but the Mihomo configuration backup could not be updated.'
 BACKUP_INTEGRITY_WARNING = ('The saved Mihomo backup checksum does not match. The current local configuration is retained. '
                             'Stop the service and use Repair saved backup to validate and import the edited backup.')
@@ -57,8 +58,9 @@ DNSSEC_NOTE = ('Unbound validates DNSSEC, so its upstreams are left unchanged; '
 DNS_RESTART_NOTE = 'Unbound is not forwarding to Mihomo; restart the service to apply the DNS integration.'
 CAPTURED_DNSSEC_NOTE = ('Unbound validates DNSSEC for the other devices; captured devices asking the router '
                         'DNS are answered by Mihomo without validation.')
-SCENE_ROUTER_DNS_NOTE = ('The router DNS did not answer at 127.0.0.1:53. The DNS scene outside China asks it '
-                         'for every name that is not Chinese, so captured devices cannot resolve them, nor '
+SCENE_ROUTER_DNS_NOTE = ('The router DNS did not answer at 127.0.0.1:53. The chosen DNS scene asks it for '
+                         'names, by default every name that is not Chinese outside China, so captured devices '
+                         'cannot resolve them, nor '
                          'their local names. Make sure Unbound, or another resolver that does not forward to '
                          'Mihomo, answers there, or choose another scene.')
 CAPTURED_WAIT_NOTE = ('Captured devices use the router DNS until the Mihomo DNS listener and the '
@@ -936,8 +938,12 @@ BASELINE_DNS = {
 # subscription. A scene replaces only the upstream servers and their policy in
 # the generated configuration; proxies, groups and rules are never touched, and
 # the stored subscription is never rewritten. It sits ABOVE the subscription
-# and UNDER the merge YAML, so a hand-written dns key still wins. Every server
-# is addressed by literal IP, so nothing needs resolving before DNS works.
+# and UNDER the merge YAML, so a hand-written dns key still wins. The built-in
+# servers are addressed by literal IP, so nothing needs resolving before DNS
+# works. Every group of servers can be replaced (dns_scene_cn, dns_scene_global,
+# dns_scene_bootstrap); an empty list means the built-in default. A replacement
+# for the Chinese or the global servers may name a host, which the bootstrap
+# servers then resolve, so the bootstrap servers themselves must be literal IPs.
 # Abroad, the near side is the router DNS itself. The far side's servers are reached through one proxy group the operator
 # names (dns_scene_group), pinned with #group, and the near side's with
 # #DIRECT, so no answer depends on how the subscription rules route a DNS
@@ -953,8 +959,58 @@ def pinned(servers, route):
     return [server + '#' + route for server in servers]
 
 
-def scene_dns(scene, group):
-    """The upstream keys of a scene, its far side reached through group; None for the subscription."""
+# The settings that replace a scene's servers, and the built-in default of each
+# per scene. A missing or empty list means the default, so settings and backups
+# from before these existed render exactly as they did.
+SCENE_SERVER_FIELDS = ('dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap')
+SCENE_SERVER_LIMIT = 8
+SCENE_SERVER_LENGTH = 256
+SCENE_SERVER_SCHEMES = ('https', 'tls', 'quic', 'udp', 'tcp')
+SCENE_SERVER_LABELS = {'dns_scene_cn': 'Chinese-name', 'dns_scene_global': 'global',
+                       'dns_scene_bootstrap': 'bootstrap'}
+SCENE_BOOTSTRAP_DEFAULT = {'abroad': (LOCAL_RESOLVER,), 'mainland': ('223.5.5.5', '119.29.29.29')}
+SCENE_GLOBAL_DEFAULT = {'abroad': (LOCAL_RESOLVER,), 'mainland': CLOUDFLARE_DOH}
+
+
+def scene_servers(scene, settings=None):
+    """The effective (chinese, global, bootstrap) server lists of a scene, defaults filled in."""
+    settings = settings or {}
+
+    def chosen(field, default):
+        stated = settings.get(field)
+        return list(stated) if isinstance(stated, list) and stated else list(default)
+
+    return (chosen('dns_scene_cn', CHINA_DOH),
+            chosen('dns_scene_global', SCENE_GLOBAL_DEFAULT.get(scene, ())),
+            chosen('dns_scene_bootstrap', SCENE_BOOTSTRAP_DEFAULT.get(scene, ())))
+
+
+def scene_uses_router_dns(settings):
+    """Whether the chosen scene asks the router DNS for names, so its silence costs more than local names."""
+    scene = settings.get('dns_scene', DNS_SCENE_DEFAULT)
+    if scene not in ('abroad', 'mainland'):
+        return False
+    return any(server_is_loopback(server) for server in sum(scene_servers(scene, settings), []))
+
+
+def server_is_loopback(server):
+    """Whether a scene server entry addresses this router itself."""
+    try:
+        host = server if '://' not in server else urlparse.urlsplit(server).hostname
+        return host == 'localhost' or ipaddress.ip_address(host).is_loopback
+    except (TypeError, ValueError):
+        return False
+
+
+def scene_dns(scene, group, settings=None):
+    """The upstream keys of a scene, its far side reached through group; None for the subscription.
+
+    settings may carry replacement server lists (SCENE_SERVER_FIELDS); an
+    absent or empty one keeps the scene's built-in servers.
+    """
+    if scene not in ('abroad', 'mainland'):
+        return None
+    chinese, world, bootstrap = scene_servers(scene, settings)
     if scene == 'abroad':
         # Outside mainland China, reaching Chinese services: Chinese names
         # are asked of Chinese resolvers through the group, normally a China
@@ -964,28 +1020,77 @@ def scene_dns(scene, group):
         # the devices that are not captured get it. A scene keeps Unbound off
         # Mihomo (captured scope only), and the router's own queries never
         # enter the tunnel, so this cannot loop.
-        return {'default-nameserver': [LOCAL_RESOLVER],
-                'proxy-server-nameserver': [LOCAL_RESOLVER],
-                'direct-nameserver': [LOCAL_RESOLVER],
+        return {'default-nameserver': bootstrap,
+                'proxy-server-nameserver': list(world),
+                'direct-nameserver': list(world),
                 'direct-nameserver-follow-policy': False,
                 # Pinned, so a merge YAML that turns respect-rules back on
                 # cannot send the router's loopback to a proxy.
-                'nameserver': pinned([LOCAL_RESOLVER], 'DIRECT'),
-                'nameserver-policy': {'geosite:private': ['system'], 'geosite:cn': pinned(CHINA_DOH, group)},
+                'nameserver': pinned(world, 'DIRECT'),
+                'nameserver-policy': {'geosite:private': ['system'], 'geosite:cn': pinned(chinese, group)},
                 'respect-rules': False}
-    if scene == 'mainland':
-        # Inside mainland China, reaching the rest of the world: Chinese names
-        # resolve directly at Chinese resolvers, and every other name is asked
-        # of Cloudflare through the group, normally the proxy, so the answer
-        # is neither poisoned nor seen on the way.
-        return {'default-nameserver': ['223.5.5.5', '119.29.29.29'],
-                'proxy-server-nameserver': list(CHINA_DOH),
-                'direct-nameserver': list(CHINA_DOH),
-                'direct-nameserver-follow-policy': False,
-                'nameserver': pinned(CLOUDFLARE_DOH, group),
-                'nameserver-policy': {'geosite:private': ['system'], 'geosite:cn': pinned(CHINA_DOH, 'DIRECT')},
-                'respect-rules': False}
-    return None
+    # Inside mainland China, reaching the rest of the world: Chinese names
+    # resolve directly at Chinese resolvers, and every other name is asked
+    # of the global servers (Cloudflare by default) through the group,
+    # normally the proxy, so the answer is neither poisoned nor seen on the way.
+    return {'default-nameserver': bootstrap,
+            'proxy-server-nameserver': list(chinese),
+            'direct-nameserver': list(chinese),
+            'direct-nameserver-follow-policy': False,
+            'nameserver': pinned(world, group),
+            'nameserver-policy': {'geosite:private': ['system'], 'geosite:cn': pinned(chinese, 'DIRECT')},
+            'respect-rules': False}
+
+
+def check_scene_servers(field, values):
+    """Refuse a replacement server list a scene could not use, naming the field."""
+    label = 'The DNS scene %s servers' % SCENE_SERVER_LABELS[field]
+    if values is None:
+        return
+    if not isinstance(values, list) or len(values) > SCENE_SERVER_LIMIT:
+        raise Error('%s must be a list of at most %d entries.' % (label, SCENE_SERVER_LIMIT))
+    seen = set()
+    for value in values:
+        if not isinstance(value, str) or not value or len(value) > SCENE_SERVER_LENGTH:
+            raise Error('%s must be text of 1 to %d characters per entry.' % (label, SCENE_SERVER_LENGTH))
+        if any(char.isspace() or ord(char) < 32 for char in value):
+            raise Error('%s must not contain spaces or line breaks: %r.' % (label, value))
+        if '#' in value:
+            raise Error('%s must not contain #, which the scene adds itself for the route: %s' % (label, value))
+        if value in seen:
+            raise Error('%s repeat %s.' % (label, value))
+        seen.add(value)
+        try:
+            bare = ipaddress.ip_address(value)
+        except ValueError:
+            bare = None
+        if bare is not None:
+            # A bare IPv6 address followed by #route is no longer recognised as
+            # one by the core; the bootstrap list is never pinned.
+            if bare.version == 6 and field != 'dns_scene_bootstrap':
+                raise Error('%s must write an IPv6 address as a URL, such as udp://[%s] or '
+                            'https://[%s]/dns-query: %s' % (label, value, value, value))
+            continue
+        if '://' not in value:
+            raise Error('%s must be an IP address or a URL such as https://host/dns-query: %s' % (label, value))
+        try:
+            parsed = urlparse.urlsplit(value)
+            host = parsed.hostname
+            parsed.port
+        except ValueError:
+            raise Error('%s has an invalid address: %s' % (label, value)) from None
+        if parsed.scheme not in SCENE_SERVER_SCHEMES:
+            raise Error('%s must use one of %s: %s' % (label, ', '.join(SCENE_SERVER_SCHEMES), value))
+        if not host or parsed.username is not None or parsed.password is not None:
+            raise Error('%s need a host and no credentials: %s' % (label, value))
+        if parsed.scheme == 'https' and len(parsed.path) < 2:
+            raise Error('%s over https need a path, usually /dns-query: %s' % (label, value))
+        if field == 'dns_scene_bootstrap':
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                raise Error('The DNS scene bootstrap servers must be addressed by literal IP, because '
+                            'they are what resolves every other server: ' + value) from None
 
 
 # Upstream keys a scene owns. A subscription value for one the scene does not
@@ -1056,7 +1161,7 @@ def apply_scene(result, settings):
     for key in SCENE_DNS_KEYS:
         dns.pop(key, None)
     dns.setdefault('enable', True)
-    dns.update(scene_dns(scene, group))
+    dns.update(scene_dns(scene, group, settings))
     result['dns'] = dns
     return result
 
@@ -3301,7 +3406,7 @@ class Manager:
                 for field in BACKUP_KEYS:
                     if field not in stored or stored[field] == '':
                         continue
-                    fallback = settings.get(field, [] if field in (*DNS_SERVER_FIELDS, 'device_list', 'capture_interfaces') else
+                    fallback = settings.get(field, [] if field in (*DNS_SERVER_FIELDS, *SCENE_SERVER_FIELDS, 'device_list', 'capture_interfaces') else
                                             'off' if field == 'device_mode'
                                             else False if field in ('tcp_redirect', 'ipv6_clients_restricted')
                                             else DNS_SCOPE_DEFAULT if field == 'dns_scope'
@@ -3580,6 +3685,8 @@ class Manager:
         if scene not in DNS_SCENES:
             raise Error('The DNS scene must be one of: ' + ', '.join(DNS_SCENES) + '.')
         check_scene_group(settings.get('dns_scene_group', ''))
+        for field in SCENE_SERVER_FIELDS:
+            check_scene_servers(field, settings.get(field))
         device_networks(settings.get('device_list'))
         capture_interfaces(settings.get('capture_interfaces'))
         if not isinstance(settings.get("secret"), str) or not settings["secret"]:
@@ -4167,7 +4274,7 @@ class Manager:
                     notes.append(IPV6_DNSSEC_NOTE)
                 notes.append(CAPTURED_DNSSEC_NOTE)
             if not settings.get('router_dns') and observed.get('router_dns_answered') is False:
-                notes.append(SCENE_ROUTER_DNS_NOTE if scene_active(settings) and settings['dns_scene'] == 'abroad'
+                notes.append(SCENE_ROUTER_DNS_NOTE if scene_active(settings) and scene_uses_router_dns(settings)
                              else LOCAL_NAMES_NOTE)
             if scene_active(settings) and self.scene_ipv6(settings):
                 notes.append(SCENE_IPV6_NOTE)
@@ -5611,7 +5718,8 @@ class Manager:
                         'router_dns', 'dns_scope', 'dns_override', 'ipv6', 'dns_hijack', 'dns_mode', 'geo_source',
                         'device_mode', 'device_list', 'capture_interfaces', 'mixed_port', 'socks_port',
                         'allow_lan', 'bind_address', 'tun_stack', 'tun_mtu', 'tcp_redirect',
-                        'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group', *DNS_SERVER_FIELDS):
+                        'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group', *SCENE_SERVER_FIELDS,
+                        *DNS_SERVER_FIELDS):
                 if key in value:
                     settings[key] = value[key]
             # Only a post that states the scene or a switch beside it decides

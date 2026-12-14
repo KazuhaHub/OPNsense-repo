@@ -123,6 +123,8 @@ $(function () {
             /* A store from before scenes existed follows the subscription. */
             $('#dns_scene').val(s.dns_scene || 'subscription');
             sceneGroups(data.proxy_groups || [], s.dns_scene_group || '');
+            /* An empty box means the scene's built-in servers; the placeholder shows them. */
+            SCENE_SERVER_FIELDS.forEach(function (field) { $('#' + field).val((s[field] || []).join('\n')); });
             sceneHeld = null;
             /* Stored beside switches it does not allow -- merge YAML
                nameservers turn the override on -- the scene is not in force,
@@ -240,6 +242,24 @@ $(function () {
     }
 
 
+    /* The built-in servers of each scene, shown as the placeholder of an empty
+       box. They mirror the backend defaults; the backend decides what is used. */
+    const SCENE_SERVER_FIELDS = ['dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap'];
+    const SCENE_DEFAULTS = {
+        abroad: {dns_scene_cn: ['https://223.5.5.5/dns-query', 'https://120.53.53.53/dns-query'],
+                 dns_scene_global: ['127.0.0.1'], dns_scene_bootstrap: ['127.0.0.1']},
+        mainland: {dns_scene_cn: ['https://223.5.5.5/dns-query', 'https://120.53.53.53/dns-query'],
+                   dns_scene_global: ['https://1.1.1.1/dns-query', 'https://1.0.0.1/dns-query'],
+                   dns_scene_bootstrap: ['223.5.5.5', '119.29.29.29']}
+    };
+
+    function sceneServerDefaults() {
+        const defaults = SCENE_DEFAULTS[$('#dns_scene').val()] || {};
+        SCENE_SERVER_FIELDS.forEach(function (field) {
+            $('#' + field).attr('placeholder', (defaults[field] || []).join('\n'));
+        });
+    }
+
     /* The values a scene set aside, put back when it is left before saving. */
     let sceneHeld = null;
 
@@ -263,7 +283,8 @@ $(function () {
         }
         $('#dns_scope').prop('disabled', scene);
         $('#router_dns,#dns_override').prop('disabled', scene);
-        $('#dns_scene_note,#dns_scene_group_row').toggle(scene);
+        $('#dns_scene_note,#dns_scene_group_row,.dns_scene_servers_row').toggle(scene);
+        sceneServerDefaults();
         const editable = $('#dns_override').is(':checked') && !$('#router_dns').is(':checked');
         $('#dns_default,#dns_nameserver,#dns_proxy_nameserver').prop('disabled', !editable);
         /* With router DNS Mihomo asks Unbound, so answering every device
@@ -522,6 +543,9 @@ $(function () {
             dns_scope: $('#dns_scope').prop('value'),
             dns_scene: $('#dns_scene').val(),
             dns_scene_group: $('#dns_scene_group').val() || '',
+            dns_scene_cn: $('#dns_scene_cn').val(),
+            dns_scene_global: $('#dns_scene_global').val(),
+            dns_scene_bootstrap: $('#dns_scene_bootstrap').val(),
             /* Sent apart from the flags: the controller keeps the stored
                declaration when a post leaves it out. */
             ipv6_clients_restricted: $('#ipv6_clients_restricted').is(':checked') ? 1 : 0,
@@ -909,7 +933,7 @@ $(function () {
                             {{ lang._('Only devices captured by transparent routing use this scene. The router DNS (Unbound) and every other device are left exactly as they are, so the DNS scope stays on captured devices, and router DNS and Override subscription DNS stay off.') }}
                         </div>
                         <div class="hidden" data-for="help_for_dnsscene">
-                            {{ lang._('Sets where Mihomo asks for DNS without editing the subscription. Only the DNS servers and their per-domain policy in the generated configuration change; proxies, proxy groups and rules are used exactly as the subscription states them. Outside China: Chinese names are asked of AliDNS and DNSPod through the group chosen below, normally the China node, and everything else of the router DNS, as for every other device. Inside China: Chinese names are asked of AliDNS and DNSPod directly, and everything else of Cloudflare through the group chosen below, normally the proxy. Local names and private ranges always go to the router DNS. A dns key in the merge YAML still wins. Follow the subscription changes nothing.') }}
+                            {{ lang._('Sets where Mihomo asks for DNS without editing the subscription. Only the DNS servers and their per-domain policy in the generated configuration change; proxies, proxy groups and rules are used exactly as the subscription states them. Outside China: Chinese names are asked of AliDNS and DNSPod through the group chosen below, normally the China node, and everything else of the router DNS, as for every other device. Inside China: Chinese names are asked of AliDNS and DNSPod directly, and everything else of Cloudflare through the group chosen below, normally the proxy. The servers of each scene can be replaced below. Local names and private ranges always go to the router DNS. A dns key in the merge YAML still wins. Follow the subscription changes nothing.') }}
                         </div>
                     </td>
                 </tr>
@@ -922,6 +946,30 @@ $(function () {
                         </div>
                         <div class="hidden" data-for="help_for_dnsscenegroup">
                             {{ lang._('The proxy group the scene reaches the far side through: Chinese resolvers outside China, Cloudflare inside China. It follows whatever node the group is set to in the dashboard. The list is the groups of the subscription as last applied; a subscription update that drops the chosen group is refused until another is chosen.') }}
+                        </div>
+                    </td>
+                </tr>
+                <tr class="dns_scene_servers_row" style="display:none">
+                    <td><a id="help_for_dnsscenecn" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Chinese-name servers') }}</td>
+                    <td><textarea class="form-control" id="dns_scene_cn" rows="2" autocomplete="off" spellcheck="false"></textarea>
+                        <div class="hidden" data-for="help_for_dnsscenecn">
+                            {{ lang._('The servers asked for Chinese names (the geosite:cn policy); inside China they also resolve the proxy nodes and direct connections. One per line or separated by commas. Each is an IP address or a URL: https://host/dns-query, tls://host, quic://host, udp://host or tcp://host, with an IP address or a host name. A host name is resolved through the bootstrap servers. Do not add #, the scene adds the route itself. Leave empty to use the built-in servers shown greyed out.') }}
+                        </div>
+                    </td>
+                </tr>
+                <tr class="dns_scene_servers_row" style="display:none">
+                    <td><a id="help_for_dnssceneglobal" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Global servers') }}</td>
+                    <td><textarea class="form-control" id="dns_scene_global" rows="2" autocomplete="off" spellcheck="false"></textarea>
+                        <div class="hidden" data-for="help_for_dnssceneglobal">
+                            {{ lang._('The servers asked for every other name. Inside China these are reached through the DNS route, so a resolver that is blocked from the router, such as 1.1.1.1 at some hosting providers, can be replaced here by your own Cloudflare Zero Trust endpoint (https://your-id.cloudflare-gateway.com/dns-query or tls://your-id.cloudflare-gateway.com) or by https://162.159.36.1/dns-query and https://162.159.46.1/dns-query. Outside China they replace the router DNS. The same address forms as above apply. Leave empty to use the built-in servers shown greyed out.') }}
+                        </div>
+                    </td>
+                </tr>
+                <tr class="dns_scene_servers_row" style="display:none">
+                    <td><a id="help_for_dnsscenebootstrap" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Scene bootstrap servers') }}</td>
+                    <td><textarea class="form-control" id="dns_scene_bootstrap" rows="2" autocomplete="off" spellcheck="false"></textarea>
+                        <div class="hidden" data-for="help_for_dnsscenebootstrap">
+                            {{ lang._('Resolve the host names used above, so every entry must be an IP address (optionally as udp://IP, tcp://IP, tls://IP, quic://IP or https://IP/dns-query): a name here has nothing left to resolve it. Leave empty to use the built-in servers shown greyed out.') }}
                         </div>
                     </td>
                 </tr>

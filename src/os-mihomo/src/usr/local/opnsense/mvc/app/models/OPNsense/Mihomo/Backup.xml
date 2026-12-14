@@ -56,6 +56,12 @@
              then keeps the scene the restored box already has. -->
         <dns_scene type="TextField"/>
         <dns_scene_group type="TextField"/>
+        <!-- Absent from a backup taken before the setting existed; the import
+             then keeps the servers the restored box already has. An empty list
+             means the scene's built-in servers. -->
+        <dns_scene_cn type="TextField"/>
+        <dns_scene_global type="TextField"/>
+        <dns_scene_bootstrap type="TextField"/>
         <dns_override type="TextField"/>
         <tcp_redirect type="TextField"/>
         <!-- Absent from a backup taken before the setting existed; the import
