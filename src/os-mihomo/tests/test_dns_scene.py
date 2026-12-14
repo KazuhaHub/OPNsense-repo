@@ -38,8 +38,9 @@ class SceneRenderTests(unittest.TestCase):
         self.overlay = m.parse_yaml(PRESET.read_bytes())
 
     def render(self, scene=None, data=None, overlay=None, group=None, **kwargs):
+        extra = {key: kwargs.pop(key) for key in list(kwargs) if key in m.SCENE_SERVER_FIELDS}
         settings = dict(self.settings, **({} if scene is None else {
-            'dns_scene': scene, 'dns_scene_group': group or ('China' if scene == 'abroad' else 'Proxy')}))
+            'dns_scene': scene, 'dns_scene_group': group or ('China' if scene == 'abroad' else 'Proxy')}), **extra)
         return m.parse_yaml(m.render(PROVIDER if data is None else data, settings,
                                      overlay=self.overlay if overlay is None else overlay, **kwargs))
 
@@ -98,6 +99,75 @@ class SceneRenderTests(unittest.TestCase):
         self.assertTrue(all(server.endswith('#DIRECT') for server in mainland['nameserver-policy']['geosite:cn']))
         self.assertTrue(all(server.endswith('#🚀 节点选择') for server in mainland['nameserver']))
         self.assertIsNone(m.scene_dns('subscription', 'Proxy'))
+
+    def test_without_replacement_servers_a_scene_renders_exactly_what_it_always_did(self):
+        # The literal values of the release before the servers were settings.
+        china = ['https://223.5.5.5/dns-query#%s', 'https://120.53.53.53/dns-query#%s']
+        before = {
+            'abroad': {'default-nameserver': ['127.0.0.1'], 'proxy-server-nameserver': ['127.0.0.1'],
+                       'direct-nameserver': ['127.0.0.1'], 'direct-nameserver-follow-policy': False,
+                       'nameserver': ['127.0.0.1#DIRECT'],
+                       'nameserver-policy': {'geosite:private': ['system'],
+                                             'geosite:cn': [item % 'China' for item in china]},
+                       'respect-rules': False},
+            'mainland': {'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+                         'proxy-server-nameserver': ['https://223.5.5.5/dns-query', 'https://120.53.53.53/dns-query'],
+                         'direct-nameserver': ['https://223.5.5.5/dns-query', 'https://120.53.53.53/dns-query'],
+                         'direct-nameserver-follow-policy': False,
+                         'nameserver': ['https://1.1.1.1/dns-query#Proxy', 'https://1.0.0.1/dns-query#Proxy'],
+                         'nameserver-policy': {'geosite:private': ['system'],
+                                               'geosite:cn': [item % 'DIRECT' for item in china]},
+                         'respect-rules': False}}
+        empty = {'dns_scene_cn': [], 'dns_scene_global': [], 'dns_scene_bootstrap': []}
+        for scene, expected in before.items():
+            group = 'China' if scene == 'abroad' else 'Proxy'
+            with self.subTest(scene):
+                self.assertEqual(expected, m.scene_dns(scene, group))
+                self.assertEqual(expected, m.scene_dns(scene, group, empty))
+                self.assertEqual(expected, m.scene_dns(scene, group, {}))
+                # Key order is part of the rendered file.
+                self.assertEqual(list(expected), list(m.scene_dns(scene, group, empty)))
+                rendered = m.parse_yaml(m.render(PROVIDER, dict(self.settings, dns_scene=scene,
+                                                                dns_scene_group=group, **empty),
+                                                 overlay=self.overlay))
+                for key, value in expected.items():
+                    self.assertEqual(value, rendered['dns'][key], key)
+                self.assertEqual(self.render(scene), rendered)
+
+    def test_replacement_servers_are_applied_and_pinned_by_scene(self):
+        custom = {'dns_scene_cn': ['https://cn.example/dns-query', '223.6.6.6'],
+                  'dns_scene_global': ['https://xxxx.cloudflare-gateway.com/dns-query'],
+                  'dns_scene_bootstrap': ['9.9.9.9']}
+        self.assertEqual({
+            'default-nameserver': ['9.9.9.9'],
+            'proxy-server-nameserver': ['https://cn.example/dns-query', '223.6.6.6'],
+            'direct-nameserver': ['https://cn.example/dns-query', '223.6.6.6'],
+            'direct-nameserver-follow-policy': False,
+            'nameserver': ['https://xxxx.cloudflare-gateway.com/dns-query#Proxy'],
+            'nameserver-policy': {'geosite:private': ['system'],
+                                  'geosite:cn': ['https://cn.example/dns-query#DIRECT', '223.6.6.6#DIRECT']},
+            'respect-rules': False}, m.scene_dns('mainland', 'Proxy', custom))
+        self.assertEqual({
+            'default-nameserver': ['9.9.9.9'],
+            'proxy-server-nameserver': ['https://xxxx.cloudflare-gateway.com/dns-query'],
+            'direct-nameserver': ['https://xxxx.cloudflare-gateway.com/dns-query'],
+            'direct-nameserver-follow-policy': False,
+            'nameserver': ['https://xxxx.cloudflare-gateway.com/dns-query#DIRECT'],
+            'nameserver-policy': {'geosite:private': ['system'],
+                                  'geosite:cn': ['https://cn.example/dns-query#China', '223.6.6.6#China']},
+            'respect-rules': False}, m.scene_dns('abroad', 'China', custom))
+        # One list replaced leaves the other two at their defaults.
+        only = m.scene_dns('mainland', 'Proxy', {'dns_scene_global': ['tls://dns.example']})
+        self.assertEqual(['tls://dns.example#Proxy'], only['nameserver'])
+        self.assertEqual(['223.5.5.5', '119.29.29.29'], only['default-nameserver'])
+        self.assertEqual(list(m.CHINA_DOH), only['direct-nameserver'])
+        rendered = self.render('mainland', dns_scene_global=['tls://dns.example'])
+        self.assertEqual(['tls://dns.example#Proxy'], rendered['dns']['nameserver'])
+
+    def test_an_unrendered_replacement_is_inert_without_a_scene(self):
+        settings = dict(self.settings, dns_scene_cn=['223.6.6.6'])
+        self.assertEqual(m.render(PROVIDER, self.settings, overlay=self.overlay),
+                         m.render(PROVIDER, settings, overlay=self.overlay))
 
     def test_a_route_the_subscription_does_not_have_is_refused_by_name(self):
         with self.assertRaisesRegex(m.Error, '"Gone"'):
@@ -336,9 +406,92 @@ class SceneSettingsTests(unittest.TestCase):
         payload = self.manager._mirror_payload()
         self.assertEqual('"mainland"', payload['dns_scene'])
         self.assertEqual('"Proxy"', payload['dns_scene_group'])
-        for key in ('dns_scene', 'dns_scene_group'):
+        for key in ('dns_scene', 'dns_scene_group', *m.SCENE_SERVER_FIELDS):
             self.assertIn(key, m.BACKUP_KEYS)
             self.assertIsNotNone(ElementTree.parse(BACKUP_MODEL).find('./items/' + key))
+
+    def refused(self, **fields):
+        with self.assertRaises(m.Error) as caught:
+            self.manager.dispatch('set-settings', self.write_post(fields))
+        return str(caught.exception)
+
+    def write_post(self, fields):
+        path = m.Path(self.temp.name) / 'post.json'
+        path.write_text(json.dumps(fields))
+        return str(path)
+
+    def test_replacement_servers_are_stored_rendered_and_kept_when_a_post_leaves_them_out(self):
+        self.captured_with('mainland')
+        self.request(dns_scene_global=['https://xxxx.cloudflare-gateway.com/dns-query'],
+                     dns_scene_cn=['223.6.6.6'], dns_scene_bootstrap=['9.9.9.9'])
+        self.assertEqual(['223.6.6.6'], self.stored()['dns_scene_cn'])
+        dns = m.parse_yaml(self.manager.config_file.read_bytes())['dns']
+        self.assertEqual(['https://xxxx.cloudflare-gateway.com/dns-query#Proxy'], dns['nameserver'])
+        self.assertEqual(['9.9.9.9'], dns['default-nameserver'])
+        self.assertEqual(['223.6.6.6#DIRECT'], dns['nameserver-policy']['geosite:cn'])
+        self.request(geo_source='metacubex')
+        self.assertEqual(['9.9.9.9'], self.stored()['dns_scene_bootstrap'])
+        # Clearing them returns to the built-in servers.
+        self.request(dns_scene_global=[], dns_scene_cn=[], dns_scene_bootstrap=[])
+        dns = m.parse_yaml(self.manager.config_file.read_bytes())['dns']
+        self.assertEqual(['https://1.1.1.1/dns-query#Proxy', 'https://1.0.0.1/dns-query#Proxy'], dns['nameserver'])
+
+    def test_a_settings_file_from_before_the_servers_existed_uses_the_defaults(self):
+        self.captured_with('mainland')
+        settings = self.stored()
+        for field in m.SCENE_SERVER_FIELDS:
+            settings.pop(field, None)
+        self.manager.write_settings(settings)
+        loaded = self.manager.settings()
+        self.assertFalse(any(field in loaded for field in m.SCENE_SERVER_FIELDS))
+        self.assertEqual(m.scene_dns('mainland', 'Proxy'), m.scene_dns('mainland', 'Proxy', loaded))
+        self.assertEqual(['https://1.1.1.1/dns-query#Proxy', 'https://1.0.0.1/dns-query#Proxy'],
+                         m.scene_dns('mainland', 'Proxy', self.manager.settings())['nameserver'])
+
+    def test_bad_replacement_servers_are_refused_by_name(self):
+        self.captured_with('mainland')
+        cases = {
+            'dns_scene_global': [
+                ([str(n) + '.example' for n in range(9)], 'at most 8'),
+                (['https://a.example/dns-query#Proxy'], '#'),
+                (['https://a.example/dns query'], 'spaces'),
+                (['ftp://a.example/x'], 'must use one of'),
+                (['https://a.example'], 'path'),
+                (['https://a.example/dns-query', 'https://a.example/dns-query'], 'repeat'),
+                (['dns.example'], 'IP address or a URL'),
+                (['https:///dns-query'], 'host'),
+                (['https://user:pw@a.example/dns-query'], 'credentials'),
+                (['tls://' + 'a' * 260], '256'),
+                ([7], 'text'),
+                ('1.1.1.1', 'list'),
+            ],
+            'dns_scene_cn': [(['tls://a.example', 'tls://a.example'], 'repeat'), (['x#y'], '#')],
+            'dns_scene_bootstrap': [
+                (['dns.example'], 'IP address or a URL'),
+                (['tls://dns.example'], 'literal IP'),
+                (['https://dns.example/dns-query'], 'literal IP'),
+            ]}
+        for field, items in cases.items():
+            for value, needle in items:
+                with self.subTest(field=field, value=value):
+                    message = self.refused(**{field: value})
+                    self.assertIn(needle, message)
+                    self.assertIn('DNS scene', message)
+        # Nothing refused was stored.
+        for field in m.SCENE_SERVER_FIELDS:
+            self.assertIn(self.stored().get(field, []), ([], None))
+
+    def test_ip_hosted_servers_are_accepted_everywhere(self):
+        for field in m.SCENE_SERVER_FIELDS:
+            m.check_scene_servers(field, ['1.1.1.1', 'udp://[2606:4700:4700::1111]', 'udp://9.9.9.9:53',
+                                          'tcp://[2606:4700::1111]:53', 'https://1.1.1.1/dns-query',
+                                          'https://[2606:4700::1111]/dns-query', 'tls://1.1.1.1:853',
+                                          'quic://223.5.5.5:853'])
+        for field in ('dns_scene_cn', 'dns_scene_global'):
+            m.check_scene_servers(field, ['https://xxxx.cloudflare-gateway.com/dns-query',
+                                          'tls://xxxx.cloudflare-gateway.com', 'quic://dns.example:853'])
+        m.check_scene_servers('dns_scene_bootstrap', [])
+        m.check_scene_servers('dns_scene_bootstrap', None)
 
 
 class SceneBackupTests(unittest.TestCase):
@@ -375,6 +528,38 @@ class SceneBackupTests(unittest.TestCase):
         self.assertEqual('subscription', self.manager.settings()['dns_scene'])
 
 
+    def test_replacement_servers_round_trip_through_the_backup(self):
+        self.seed()
+        custom = {'dns_scene': 'mainland', 'dns_scene_group': 'Proxy', 'dns_scope': 'captured',
+                  'dns_scene_cn': ['223.6.6.6'], 'dns_scene_global': ['tls://xxxx.cloudflare-gateway.com'],
+                  'dns_scene_bootstrap': ['9.9.9.9']}
+        self.manager.write_settings(dict(self.manager.settings(), **custom))
+        payload = self.manager._mirror_payload()
+        self.assertEqual('["tls://xxxx.cloudflare-gateway.com"]', payload['dns_scene_global'])
+        self.assertTrue(self.manager.mirror_backup()['ok'])
+        self.manager.write_settings(dict(self.manager.settings(), dns_scene_cn=[], dns_scene_global=['1.0.0.1'],
+                                         dns_scene_bootstrap=[]))
+        self.assertTrue(self.manager.restore_backup(force=True)['restored'])
+        settings = self.manager.settings()
+        for field in m.SCENE_SERVER_FIELDS:
+            self.assertEqual(custom[field], settings[field])
+        # A backup from before the servers existed keeps what the box has.
+        older = dict(self.store.value)
+        for field in m.SCENE_SERVER_FIELDS:
+            older.pop(field)
+        older['checksum'] = self.manager._backup_checksum(older)
+        self.manager.write_settings(dict(settings, dns_scene_global=['1.0.0.1']))
+        self.store.value = older
+        self.assertTrue(self.manager.restore_backup(force=True)['restored'])
+        self.assertEqual(['1.0.0.1'], self.manager.settings()['dns_scene_global'])
+        # A stored list that is not a list of valid servers refuses the restore.
+        bad = dict(self.store.value, dns_scene_global=m.json.dumps(['a b']))
+        bad['checksum'] = self.manager._backup_checksum(bad)
+        self.store.value = bad
+        with self.assertRaises(m.Error):
+            self.manager.restore_backup(force=True)
+
+
 class ScenePageTests(unittest.TestCase):
     def setUp(self):
         self.view = VIEW.read_text()
@@ -388,6 +573,26 @@ class ScenePageTests(unittest.TestCase):
         self.assertIn("sceneGroups(data.proxy_groups || [], s.dns_scene_group || '');", self.view)
         self.assertIn("$('#dns_scene').val(s.dns_scene || 'subscription');", self.view)
         self.assertIn("$('#dns_scene').on('change', updateDnsControls);", self.view)
+
+    def test_the_page_offers_the_server_lists_and_their_defaults(self):
+        for field in m.SCENE_SERVER_FIELDS:
+            self.assertIn('<textarea class="form-control" id="%s"' % field, self.view)
+            self.assertIn("%s: $('#%s').val()," % (field, field), self.view)
+            self.assertIn("'%s'" % field, re.search(r'SCENE_SERVER_FIELDS = \[(.*?)\];', self.api, re.S).group(1))
+            self.assertNotIn("'%s'" % field, re.search(r' LISTS = \[(.*?)\];', self.api, re.S).group(1),
+                             'an omitted list must keep the stored one, not clear it')
+        self.assertIn("if (isset($given[$field]))", self.api)
+        self.assertIn("$('#dns_scene_note,#dns_scene_group_row,.dns_scene_servers_row').toggle(scene);", self.view)
+        # The greyed defaults shown must be the ones the backend uses.
+        defaults = re.search(r'const SCENE_DEFAULTS = (\{.*?\n    \});', self.view, re.S).group(1)
+        for scene in SCENES:
+            shown = {}
+            block = re.search(scene + r': \{(.*?)\}', defaults, re.S).group(1)
+            for field, items in re.findall(r'(dns_scene_\w+): \[(.*?)\]', block, re.S):
+                shown[field] = re.findall(r"'([^']+)'", items)
+            cn, world, bootstrap = m.scene_servers(scene)
+            self.assertEqual({'dns_scene_cn': cn, 'dns_scene_global': world, 'dns_scene_bootstrap': bootstrap},
+                             shown, scene)
 
     def test_the_page_holds_the_companion_switches_while_a_scene_is_chosen(self):
         self.assertIn("$('#dns_scope').val('captured');", self.view)
@@ -411,5 +616,26 @@ class ScenePageTests(unittest.TestCase):
         self.assertNotIn('dns_scene', re.search(r'CHOICES = \[(.*?)\];', self.api, re.S).group(1))
 
 
+class SceneRouterDnsTests(unittest.TestCase):
+    def test_router_dns_use_follows_effective_lists(self):
+        uses = m.scene_uses_router_dns
+        self.assertTrue(uses({'dns_scene': 'abroad'}))
+        self.assertFalse(uses({'dns_scene': 'mainland'}))
+        self.assertFalse(uses({'dns_scene': 'subscription'}))
+        self.assertFalse(uses({'dns_scene': 'abroad',
+                               'dns_scene_global': ['https://gw.example.com/dns-query'],
+                               'dns_scene_bootstrap': ['9.9.9.9']}))
+        self.assertTrue(uses({'dns_scene': 'mainland', 'dns_scene_bootstrap': ['127.0.0.1']}))
+        self.assertTrue(uses({'dns_scene': 'mainland', 'dns_scene_cn': ['udp://127.0.0.1:53']}))
+
+    def test_bare_ipv6_is_refused_where_the_route_is_appended(self):
+        for field in ('dns_scene_cn', 'dns_scene_global'):
+            with self.assertRaises(m.Error):
+                m.check_scene_servers(field, ['2606:4700::1111'])
+            m.check_scene_servers(field, ['udp://[2606:4700::1111]'])
+        m.check_scene_servers('dns_scene_bootstrap', ['2606:4700::1111'])
+
+
 if __name__ == '__main__':
     unittest.main()
+

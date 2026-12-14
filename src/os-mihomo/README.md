@@ -82,7 +82,7 @@ Unbound 开启 DNSSEC 验证时仍允许“仅透明路由接管的设备”：�
 
 当前发布范围是 IPv4 客户端。选择“通过路由器 DNS 解析”时，若 RA/DHCPv6 已向客户端提供 IPv6，而 Mihomo IPv6 关闭，插件拒绝启用；运行中出现这种变化会提示；开启“仅向未接管设备提供 IPv6”时除外。检测覆盖 OPNsense 26.7 的 radvd 条目与 track6 自动 RA、Dnsmasq 的 IPv6 地址池、Kea DHCPv6 和指向 IPv6 服务器的 DHCP 中继；仅开启 Dnsmasq 全局 RA 开关或使用 identity association 不算提供 IPv6。选择“通过路由器 DNS 解析”时，插件不抑制 AAAA。路由器 DNS 关闭且 DNS 接管范围为“所有设备”时，Mihomo 按其 IPv6 开关应答（默认关闭），所有使用路由器 DNS 的客户端都拿不到 Unbound 转发给 Mihomo 的域名的 AAAA 记录，未被接管的客户端也一样。范围为“仅透明路由接管的设备”时，Mihomo 只应答这些设备发往路由器的 IPv4 查询；被接管设备拿到 Mihomo 不承载的 IPv6 地址时，范围按“所有设备”运行（见上文）。插件从不修改 RA/DHCPv6；Mihomo IPv6 关闭时，原生 IPv6 流量绕过 TUN。未来启用客户端 IPv6 代理应完成独立端到端验证。
 
-**DNS 场景。**“DNS 场景”（设置项 `dns_scene`，位于 DNS 页最上方）按路由器的部署位置一次性设定 Mihomo 自己的 DNS，不需要修改订阅。它只替换生成配置中的上游服务器及其按域名的策略：`default-nameserver`、`proxy-server-nameserver`、`direct-nameserver`、`nameserver`、`nameserver-policy`、`respect-rules`，订阅中的 `fallback` 一并去掉；代理、代理组和规则完全按订阅使用，存储的订阅文件也不会被改写。场景位于订阅之上、合并 YAML 之下，合并 YAML 中写明的 `dns` 键仍然优先；线路组在合并 YAML 应用之后检查，所以合并 YAML 新增的组也可以选。所有服务器都用 IP 地址，启动时不需要先解析任何名字。回国场景的近端一侧就是路由器 DNS（`127.0.0.1`）：场景只接管被接管设备，Unbound 不会转发回 Mihomo，路由器自身的查询也不进隧道，所以不会循环。远端一侧的服务器经“DNS 线路”选定的代理组发出（地址后加 `#组名`），近端一侧固定直连（`#DIRECT`），所以不依赖订阅规则怎样路由 DNS 服务器的地址：很多订阅把 1.1.1.1、223.5.5.5 写死为 DIRECT。线路列表取自最近一次应用的订阅；订阅更新后不再有所选的组时，更新会被拒绝，原配置继续运行，直到另选一个组。
+**DNS 场景。**“DNS 场景”（设置项 `dns_scene`，位于 DNS 页最上方）按路由器的部署位置一次性设定 Mihomo 自己的 DNS，不需要修改订阅。它只替换生成配置中的上游服务器及其按域名的策略：`default-nameserver`、`proxy-server-nameserver`、`direct-nameserver`、`nameserver`、`nameserver-policy`、`respect-rules`，订阅中的 `fallback` 一并去掉；代理、代理组和规则完全按订阅使用，存储的订阅文件也不会被改写。场景位于订阅之上、合并 YAML 之下，合并 YAML 中写明的 `dns` 键仍然优先；线路组在合并 YAML 应用之后检查，所以合并 YAML 新增的组也可以选。内置的服务器都用 IP 地址，启动时不需要先解析任何名字（服务器也可以自行替换，见下文）。回国场景的近端一侧就是路由器 DNS（`127.0.0.1`）：场景只接管被接管设备，Unbound 不会转发回 Mihomo，路由器自身的查询也不进隧道，所以不会循环。远端一侧的服务器经“DNS 线路”选定的代理组发出（地址后加 `#组名`），近端一侧固定直连（`#DIRECT`），所以不依赖订阅规则怎样路由 DNS 服务器的地址：很多订阅把 1.1.1.1、223.5.5.5 写死为 DIRECT。线路列表取自最近一次应用的订阅；订阅更新后不再有所选的组时，更新会被拒绝，原配置继续运行，直到另选一个组。
 
 | 场景 | 中国域名（`geosite:cn`） | 其他域名 |
 |---|---|---|
@@ -90,7 +90,19 @@ Unbound 开启 DNSSEC 验证时仍允许“仅透明路由接管的设备”：�
 | 海外部署，回国 | 阿里 DNS / DNSPod 的 DoH，经所选代理组（通常是回国节点）发出，得到与国内一致的解析 | 路由器 DNS（Unbound），与未接管的设备相同：海外没有污染，还能用上它的缓存、黑名单和本地域名 |
 | 国内部署，出国 | 阿里 DNS / DNSPod 的 DoH，直连 | Cloudflare DoH，经所选代理组（通常是代理）发出，避免污染 |
 
-两种场景都关闭 `respect-rules`，`geosite:private` 和路由器的本地域名交给路由器 DNS。回国场景依赖路由器 DNS 在 `127.0.0.1:53` 应答；它不应答时，状态会说明被接管设备无法解析国外域名。
+两种场景都关闭 `respect-rules`，`geosite:private` 和路由器的本地域名交给路由器 DNS。使用内置服务器时，回国场景依赖路由器 DNS 在 `127.0.0.1:53` 应答；只要生效的服务器列表里有指向本路由器的地址而它不应答，状态就会说明被接管设备无法解析这些域名。
+
+**替换场景的服务器。**场景里没有写死的服务器。DNS 页上的三个列表（设置项 `dns_scene_cn`、`dns_scene_global`、`dns_scene_bootstrap`，每个最多 8 项，每行一项或用逗号分隔）可替换内置服务器；留空即用默认值，所以已有的安装和备份渲染结果与以前完全一致。
+
+| 列表 | 用途 | 默认值 |
+|---|---|---|
+| 中国域名服务器（`dns_scene_cn`） | `geosite:cn`；出国场景还用于 `proxy-server-nameserver` 和 `direct-nameserver` | `https://223.5.5.5/dns-query`、`https://120.53.53.53/dns-query` |
+| 全球服务器（`dns_scene_global`） | 其他所有域名（`nameserver`；回国场景还用于不带 `#` 的 `proxy-server-nameserver` 和 `direct-nameserver`） | 出国场景 `https://1.1.1.1/dns-query`、`https://1.0.0.1/dns-query`；回国场景 `127.0.0.1` |
+| 引导服务器（`dns_scene_bootstrap`） | `default-nameserver`，用来解析上面两个列表中的主机名 | 出国场景 `223.5.5.5`、`119.29.29.29`；回国场景 `127.0.0.1` |
+
+每项是纯 IP 地址，或协议为 `https`、`tls`、`quic`、`udp`、`tcp` 的 URL；`https` 必须写路径（通常是 `/dns-query`，不会自动补全）。每项不能含空白或 `#`（场景自己会追加 `#组名` 或 `#DIRECT`），不能重复，长度不超过 256。中国域名和全球服务器可以写主机名，例如 `https://xxxx.cloudflare-gateway.com/dns-query`，由引导服务器解析；引导服务器必须是 IP 形式（IP 地址，或主机为 IP 的 URL），因为没有别的服务器能解析它们。内容无效时保存会按名称被拒绝。
+
+例：某些 VPS 服务商封锁了到 1.1.1.1、1.0.0.1、8.8.8.8 的 TCP 443，出国场景默认的全球服务器（Cloudflare）就不可用。可以在全球服务器里改填自己的 Cloudflare Zero Trust 地址（`https://xxxx.cloudflare-gateway.com/dns-query` 或 `tls://xxxx.cloudflare-gateway.com`），或改用 Cloudflare 的另一组地址 `https://162.159.36.1/dns-query`、`https://162.159.46.1/dns-query`。
 
 **场景只服务被接管的设备，不改动 Unbound。**选择场景后，DNS 接管范围固定为“仅透明路由接管的设备”，“通过路由器 DNS 解析”和“覆盖订阅 DNS”保持关闭，页面会锁定这三项，保存时后端也会拒绝其他组合。降级后在旧页面改了这些开关、恢复了与场景不符的旧备份（恢复时会直接改回“跟随订阅”），或者合并 YAML 写了 nameserver（这会打开“覆盖订阅 DNS”）时，场景不报错，只是不生效，状态会说明原因，在 DNS 页重新保存即可。Unbound 的配置、上游、黑名单和本地域名都不变，未被接管的设备照常使用路由器 DNS。被接管设备拿到 IPv6 而 Mihomo IPv6 关闭时，场景不会像普通的“仅透明路由接管的设备”那样退回“所有设备”，只在状态中提示（最多每 30 秒检查一次，开机后才拿到前缀也会提示），请不要给被接管设备分配 IPv6，或开启 Mihomo IPv6。
 

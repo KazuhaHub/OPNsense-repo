@@ -46,6 +46,8 @@ class SettingsController extends ApiControllerBase
     private const CHOICES = ['dns_mode' => 'fake-ip', 'geo_source' => 'metacubex', 'device_mode' => 'off',
                              'tun_stack' => 'gvisor'];
     private const LISTS = ['dns_default', 'dns_nameserver', 'dns_proxy_nameserver', 'device_list', 'capture_interfaces'];
+    /* Posted only when present, so an older page keeps the stored lists. */
+    private const SCENE_SERVER_FIELDS = ['dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap'];
     /* Sent as numbers rather than strings, because the backend distinguishes
        them: a port that arrives as "7890" fails its type check. */
     private const NUMBERS = ['mixed_port' => 7890, 'socks_port' => 7891, 'tun_mtu' => 1420];
@@ -112,6 +114,14 @@ class SettingsController extends ApiControllerBase
         }
         if (isset($given['dns_scene_group'])) {
             $payload['dns_scene_group'] = (string)$given['dns_scene_group'];
+        }
+        /* Nor have the scene's server lists: a page or script that does not
+           post them keeps the stored lists instead of clearing them. An empty
+           posted field is an empty list, which means the scene's defaults. */
+        foreach (self::SCENE_SERVER_FIELDS as $field) {
+            if (isset($given[$field])) {
+                $payload[$field] = array_values(preg_split('/[\s,]+/', (string)$given[$field], -1, PREG_SPLIT_NO_EMPTY));
+            }
         }
         /* Nor has the declaration that captured devices get no IPv6: without
            the key the stored answer stands, and nothing stored means off. It
