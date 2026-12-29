@@ -22,6 +22,8 @@ BACKUP_MODEL = SOURCE / 'mvc/app/models/OPNsense/Mihomo/Backup.xml'
 ACTIONS = SOURCE / 'service/conf/actions.d/actions_mihomo.conf'
 HOUR = 3600
 WORKER = ['/usr/local/bin/python3', m.SCRIPT, 'sub-update']
+# The schedule's own, which keeps a core running whose subscription has not changed.
+SCHEDULED = WORKER + ['auto']
 
 
 class Worker:
@@ -132,11 +134,11 @@ class PeriodValidationTests(ScheduleCase):
 
 
 class ScheduleTests(ScheduleCase):
-    def test_it_runs_the_worker_the_manual_button_queues_once_per_period(self):
+    def test_it_queues_its_worker_once_per_period(self):
         self.schedule(True, 6)
         self.wait(5)
         # Nothing was ever fetched under the schedule, so the first is due.
-        self.assertEqual([WORKER], [arguments for arguments, _ in self.spawned])
+        self.assertEqual([SCHEDULED], [arguments for arguments, _ in self.spawned])
         self.assertEqual(str(self.spawned[0][1].pid), self.manager.path('/var/run/mihomo-update.pid').read_text())
         self.assertIn('every 6 hours', self.sub_log())
         self.finish()
@@ -316,6 +318,78 @@ class ScheduleTests(ScheduleCase):
         with restarted.lock(blocking=False):
             restarted.watchdog_tick()
         self.assertEqual(1, len(self.spawned), 'a reboot fetched again inside the period')
+
+
+class UnchangedSubscriptionTests(ScheduleCase):
+    """A scheduled refresh that downloads what is already in use leaves the core and its connections alone."""
+
+    def update(self, content=SUBSCRIPTION, **options):
+        self.system.events.clear()
+        with mock.patch.object(m, 'fetch_subscription', return_value=content):
+            return self.manager.update(**options)
+
+    def test_a_scheduled_refresh_of_an_unchanged_subscription_does_not_restart_the_core(self):
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                  for path in (self.manager.config_file, self.manager.source_file)}
+        core = self.system.identity
+        result = self.update(automatic=True)
+        self.assertEqual({'applied': False, 'unchanged': True}, result)
+        self.assertEqual([], [event for event in self.system.events
+                              if event in ('stop', 'validate', 'start-transparent', 'start-proxy', 'dns-off')])
+        self.assertTrue(self.system.alive)
+        self.assertEqual(core, self.system.identity)
+        self.assertEqual(before, {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before})
+        self.assertEqual('completed', json.loads(self.manager.path('/var/run/mihomo-update.json').read_text())['status'])
+        self.assertIn(m.AUTO_UPDATE_UNCHANGED_LOG, self.sub_log())
+        # It still counts as this period's attempt.
+        self.assertEqual(int(self.now), self.manager.last_update_attempt())
+
+    def test_a_scheduled_refresh_of_a_changed_subscription_is_applied(self):
+        changed = SUBSCRIPTION + b'# one more line\n'
+        result = self.update(changed, automatic=True)
+        self.assertTrue(result['applied'])
+        self.assertIn('stop', self.system.events)
+        self.assertIn('start-transparent', self.system.events)
+        self.assertEqual(changed, self.manager.source_file.read_bytes())
+        self.assertNotIn(m.AUTO_UPDATE_UNCHANGED_LOG, self.sub_log())
+
+    def test_a_manual_update_of_an_unchanged_subscription_is_applied_as_before(self):
+        result = self.update()
+        self.assertTrue(result['applied'])
+        self.assertIn('stop', self.system.events)
+        self.assertIn('start-transparent', self.system.events)
+
+    def test_an_unchanged_subscription_is_applied_while_no_core_runs(self):
+        # Nothing is restarted then, so there is nothing to spare.
+        self.manager.dispatch('stop')
+        self.assertTrue(self.update(automatic=True)['applied'])
+
+    def test_a_scheduled_download_that_is_invalid_is_refused_as_a_manual_one_is(self):
+        with self.assertRaises(m.Error):
+            self.update(b'rules: [not, a, subscription', automatic=True)
+        self.assertEqual(SUBSCRIPTION, self.manager.source_file.read_bytes())
+
+    def test_the_button_refuses_while_the_scheduled_worker_runs_and_the_other_way_round(self):
+        for running in (WORKER, SCHEDULED):
+            with self.subTest(running=running):
+                self.system.process_running = lambda path, executable, arguments: arguments == running
+                with self.assertRaisesRegex(m.Error, 'already queued or running'):
+                    self.manager.queue_update()
+                with self.assertRaisesRegex(m.Error, 'already queued or running'):
+                    self.manager.queue_update(automatic=True)
+        self.assertEqual([], self.spawned)
+
+    def test_the_worker_tells_the_manager_that_the_schedule_started_it(self):
+        for argv, expected in ((['sub-update', 'auto'], True), (['sub-update'], False)):
+            with self.subTest(argv=argv):
+                manager = mock.Mock()
+                manager.update.return_value = {}
+                with mock.patch.object(m, 'Manager', return_value=manager), \
+                        mock.patch.object(m.os, 'geteuid', return_value=0), \
+                        mock.patch.object(m.sys, 'argv', ['mihomo.py'] + argv), \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(0, m.main())
+                manager.update.assert_called_once_with(automatic=expected)
 
 
 class NoScheduledJobTests(ScheduleCase):

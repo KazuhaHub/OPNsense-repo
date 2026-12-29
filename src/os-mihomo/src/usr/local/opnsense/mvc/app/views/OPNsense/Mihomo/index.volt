@@ -709,7 +709,7 @@ $(function () {
                     <td>
                         <input type="number" class="form-control" id="sub_update_hours" min="1" max="720" step="1" placeholder="24">
                         <div class="hidden" data-for="help_for_sub_update_hours">
-                            {{ lang._('Whole hours between automatic updates, from 1 to 720 (30 days); empty means 24. Counted from the last attempt, successful or not, so a failed update is tried again one interval later. Each successful update restarts the core, which resets open proxied connections.') }}
+                            {{ lang._('Whole hours between automatic updates, from 1 to 720 (30 days); empty means 24. Counted from the last attempt, successful or not, so a failed update is tried again one interval later. A subscription that has changed is applied by restarting the core, which resets open proxied connections; one that has not changed leaves the core running.') }}
                         </div>
                     </td>
                 </tr>

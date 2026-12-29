@@ -246,7 +246,17 @@ ROOT_ANCHOR = '/var/unbound/root.key'
 # A core that has only just started is given AUTO_UPDATE_SETTLE seconds first:
 # at boot the WAN may not be up, and a fetch that fails then would use up the
 # whole period; after a crash the restart is left to finish.
+# Applying a subscription restarts the core, which resets every proxied
+# connection. The button is asked for that; the schedule is not, so its worker
+# ('sub-update auto') leaves a running core alone when the download is byte
+# for byte the subscription already in use. Every change to the settings or
+# the merge YAML applies itself, and the watchdog applies new router DNS
+# upstreams, so the one thing left waiting is what only a restart ever picked
+# up: the router's local names, which reach the core with the next restart or
+# manual update, no longer with the next scheduled one.
 AUTO_UPDATE_SETTLE = 120
+AUTO_UPDATE_UNCHANGED_LOG = ('Automatic update: the subscription has not changed; the running configuration '
+                             'is kept and the core is not restarted.')
 SUB_UPDATE_HOURS = (1, 720)
 SUB_UPDATE_HOURS_DEFAULT = 24
 SUB_UPDATE_KEYS = ('sub_auto_update', 'sub_update_hours')
@@ -4899,7 +4909,7 @@ class Manager:
         atomic_write(self.path("/var/run/mihomo-update.json"),
                      json.dumps({"status": status, "error": error, "updated": time.time()}).encode(), 0o644)
 
-    def update(self):
+    def update(self, automatic=False):
         # Network waits must not prevent the watchdog from restoring DNS.
         path = self.path("/var/run/os-mihomo-sub.lock")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -4932,6 +4942,10 @@ class Manager:
                     if (latest["subscription_url"], latest["device"]) != (settings["subscription_url"], settings["device"]):
                         raise Error("Subscription settings changed during download. The response was discarded.")
                     running = self.system.running()
+                    if automatic and running and self.subscription_unchanged(content):
+                        self.log(AUTO_UPDATE_UNCHANGED_LOG)
+                        self.update_status("completed")
+                        return {"applied": False, "unchanged": True}
                     try:
                         result = self.apply(content, latest)
                     except (Error, OSError, ValueError, TypeError, KeyError) as error:
@@ -4948,11 +4962,21 @@ class Manager:
                 self.update_status("failed", message)
                 raise
 
-    def queue_update(self):
+    def subscription_unchanged(self, content):
+        """Whether content is exactly the subscription in use."""
+        try:
+            return self.source_file.read_bytes() == content
+        except OSError:
+            return False
+
+    def queue_update(self, automatic=False):
         self.settings()
         path = self.path("/var/run/mihomo-update.pid")
-        worker = ['/usr/local/bin/python3', SCRIPT, 'sub-update']
-        if self.system.process_running(str(path), worker[0], worker):
+        manual = ['/usr/local/bin/python3', SCRIPT, 'sub-update']
+        scheduled = manual + ['auto']
+        worker = scheduled if automatic else manual
+        # Either kind may be the one the pid file names.
+        if any(self.system.process_running(str(path), known[0], known) for known in (manual, scheduled)):
             raise Error("A subscription update is already queued or running.")
         process = subprocess.Popen(worker,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -4977,7 +5001,9 @@ class Manager:
 
         The watchdog calls this every tick. It queues the worker the manual
         button queues (queue_update()), so the fetch, the validation and the
-        rollback to the last good configuration are the ones of that path.
+        rollback to the last good configuration are the ones of that path;
+        the one difference is that an unchanged subscription is not applied
+        again (AUTO_UPDATE_UNCHANGED_LOG).
         Only a running core is refreshed: one that is down is being rescued
         or restarted, and an update would start a second change beside that.
         The attempt is recorded here as well as in update(), because a worker
@@ -5019,7 +5045,7 @@ class Manager:
                 return
             self._update_stamp_failed = False
             try:
-                self.queue_update()
+                self.queue_update(automatic=True)
             except (Error, OSError) as error:
                 self.log(AUTO_UPDATE_FAILED_LOG % (str(error) if isinstance(error, Error)
                                                    else 'the worker could not be started', hours))
@@ -5971,7 +5997,7 @@ def main():
             time.sleep(5)
     try:
         if args.action == "sub-update":
-            result = manager.update()
+            result = manager.update(automatic=args.argument == 'auto')
         else:
             with manager.lock():
                 result = manager.dispatch(args.action, args.argument)
