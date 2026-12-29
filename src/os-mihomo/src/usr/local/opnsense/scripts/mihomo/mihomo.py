@@ -49,7 +49,8 @@ BACKUP_KEYS = ('subscription_url', 'secret', 'device', 'service_enabled', 'trans
                'dns_proxy_nameserver',
                'device_mode', 'device_list', 'capture_interfaces', 'controller', 'tcp_redirect',
                'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group',
-               'dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap')
+               'dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap',
+               'sub_auto_update', 'sub_update_hours')
 BACKUP_WARNING = 'The operation completed, but the Mihomo configuration backup could not be updated.'
 BACKUP_INTEGRITY_WARNING = ('The saved Mihomo backup checksum does not match. The current local configuration is retained. '
                             'Stop the service and use Repair saved backup to validate and import the edited backup.')
@@ -233,6 +234,26 @@ RESOLVER_CACHE_KEPT_LOG = ("Unbound's cache could not be emptied after the DNS c
 UNBOUND_CONTROL = ['/usr/local/sbin/unbound-control', '-c', '/var/unbound/unbound.conf']
 FORWARDER = '127.0.0.1@1053'
 ROOT_ANCHOR = '/var/unbound/root.key'
+# The subscription refreshes itself only when sub_auto_update is stored as
+# true, every sub_update_hours whole hours. The watchdog carries the schedule
+# (Manager.auto_update_tick()): it already runs for exactly as long as the
+# service does, so there is no cron item to create, to tell apart from one the
+# administrator made, or to leave behind on removal. The period is counted
+# from the last attempt whoever made it -- the button, the CLI, a cron job or
+# the schedule -- and whether or not it succeeded, so nothing fetches twice in
+# a period and a provider that refuses is asked again a period later, not five
+# seconds later. One hour is the shortest: providers ban clients that poll.
+# A core that has only just started is given AUTO_UPDATE_SETTLE seconds first:
+# at boot the WAN may not be up, and a fetch that fails then would use up the
+# whole period; after a crash the restart is left to finish.
+AUTO_UPDATE_SETTLE = 120
+SUB_UPDATE_HOURS = (1, 720)
+SUB_UPDATE_HOURS_DEFAULT = 24
+SUB_UPDATE_KEYS = ('sub_auto_update', 'sub_update_hours')
+AUTO_UPDATE_LOG = 'Automatic update: the subscription is refreshed every %d hours and one is due.'
+AUTO_UPDATE_FAILED_LOG = 'Automatic update: the refresh could not be queued (%s); the next follows in %d hours.'
+AUTO_UPDATE_STAMP_LOG = ('Automatic update: the time of the attempt could not be recorded, so nothing is fetched '
+                         'automatically until it can be.')
 STATE_SCHEMA = 1
 SCRIPT = "/usr/local/opnsense/scripts/mihomo/mihomo.py"
 HELPER = "/usr/local/opnsense/scripts/mihomo/setup_unbound.php"
@@ -3070,6 +3091,14 @@ class Manager:
         # Probes are timed with the system-wide monotonic clock, which the
         # routing adapter, another process, reads the verdict's age with.
         self.clock = time.monotonic
+        # Wall time, for the one schedule that has to survive a reboot.
+        self.wall = time.time
+        self.update_attempt_file = self.state / 'sub-update-attempt'
+        # The worker the schedule started, kept so that this process reaps it.
+        self._update_worker = None
+        # Since when, on self.clock, this process has seen the core running.
+        self._update_settled = None
+        self._update_stamp_failed = False
         self.sleep = time.sleep
         self.backup_transport = backup_transport or self._backup_transport
         self.proxy_api = proxy_api or self._proxy_api
@@ -3408,7 +3437,9 @@ class Manager:
                         continue
                     fallback = settings.get(field, [] if field in (*DNS_SERVER_FIELDS, *SCENE_SERVER_FIELDS, 'device_list', 'capture_interfaces') else
                                             'off' if field == 'device_mode'
-                                            else False if field in ('tcp_redirect', 'ipv6_clients_restricted')
+                                            else False if field in ('tcp_redirect', 'ipv6_clients_restricted',
+                                                                    'sub_auto_update')
+                                            else SUB_UPDATE_HOURS_DEFAULT if field == 'sub_update_hours'
                                             else DNS_SCOPE_DEFAULT if field == 'dns_scope'
                                             else DNS_SCENE_DEFAULT if field == 'dns_scene'
                                             else '' if field == 'dns_scene_group' else LOOPBACK_CONTROLLER)
@@ -3634,13 +3665,18 @@ class Manager:
     def check_settings(self, settings):
         for key in ("transparent", "dns_fallback", "service_enabled", 'router_dns',
                     'dns_override', 'ipv6', 'dns_hijack', 'allow_lan', 'tcp_redirect',
-                    'ipv6_clients_restricted'):
+                    'ipv6_clients_restricted', 'sub_auto_update'):
             # A switch newer than its settings file is off until stored.
             if key not in settings and (key in SWITCH_DEFAULTS
-                                        or key in ('tcp_redirect', 'ipv6_clients_restricted')):
+                                        or key in ('tcp_redirect', 'ipv6_clients_restricted',
+                                                   'sub_auto_update')):
                 continue
             if not isinstance(settings.get(key), bool):
                 raise Error("Service policies must be boolean values.")
+        hours = settings.get('sub_update_hours', SUB_UPDATE_HOURS_DEFAULT)
+        if type(hours) is not int or not SUB_UPDATE_HOURS[0] <= hours <= SUB_UPDATE_HOURS[1]:
+            raise Error('The automatic update interval must be a whole number between %d and %d hours.'
+                        % SUB_UPDATE_HOURS)
         if settings.get('dns_mode', DNS_MODE_DEFAULT) not in DNS_MODES:
             raise Error("The DNS mode must be one of: " + ", ".join(DNS_MODES) + ".")
         if settings.get('geo_source', GEO_SOURCE_DEFAULT) not in GEO_SOURCES:
@@ -4885,6 +4921,9 @@ class Manager:
                     if port:
                         proxy = ('[' + bind + ']' if ':' in bind else bind) + ':' + str(port)
             self.update_status("running")
+            # Before the fetch, and whatever becomes of it: see SUB_UPDATE_HOURS.
+            with contextlib.suppress(OSError):
+                self.record_update_attempt()
             self.log("Fetching the subscription directly.")
             try:
                 content = fetch_subscription(settings["subscription_url"], "OPNsense-Mihomo/1 (" + settings["device"] + ")", proxy)
@@ -4918,8 +4957,76 @@ class Manager:
         process = subprocess.Popen(worker,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, start_new_session=True)
+        self._update_worker = process
         atomic_write(path, str(process.pid).encode())
         return {"queued": True}
+
+    def record_update_attempt(self):
+        atomic_write(self.update_attempt_file, b'%d\n' % int(self.wall()))
+
+    def last_update_attempt(self):
+        """When a subscription fetch was last attempted, in wall seconds, or None."""
+        try:
+            text = self.update_attempt_file.read_text().strip()
+        except (OSError, ValueError):
+            return None
+        return int(text) if re.fullmatch(r'[0-9]{1,12}', text) else None
+
+    def auto_update_tick(self, settings):
+        """Queue the subscription refresh the schedule owes, if it owes one; see SUB_UPDATE_HOURS.
+
+        The watchdog calls this every tick. It queues the worker the manual
+        button queues (queue_update()), so the fetch, the validation and the
+        rollback to the last good configuration are the ones of that path.
+        Only a running core is refreshed: one that is down is being rescued
+        or restarted, and an update would start a second change beside that.
+        The attempt is recorded here as well as in update(), because a worker
+        that dies before it fetches would otherwise be queued again five
+        seconds later; if it cannot be recorded nothing is queued, and the
+        log says so once. An attempt recorded less than a period in the
+        future -- a clock correction -- still counts; one further ahead
+        counts as none, or it would hold the schedule until then. Without a
+        subscription URL there is nothing to fetch. Nothing here raises: this
+        is housekeeping beside the watchdog's own work.
+        """
+        try:
+            worker = self._update_worker
+            if worker is not None:
+                # Reaps it too: it is this long-lived process's child.
+                if worker.poll() is None:
+                    return
+                self._update_worker = None
+            if not self.system.running():
+                self._update_settled = None
+                return
+            if self._update_settled is None:
+                self._update_settled = self.clock()
+            if settings.get('sub_auto_update') is not True or not settings.get('subscription_url'):
+                return
+            if self.clock() - self._update_settled < AUTO_UPDATE_SETTLE:
+                return
+            hours = settings.get('sub_update_hours', SUB_UPDATE_HOURS_DEFAULT)
+            now = self.wall()
+            last = self.last_update_attempt()
+            if last is not None and abs(now - last) < hours * 3600:
+                return
+            try:
+                self.record_update_attempt()
+            except OSError:
+                if not self._update_stamp_failed:
+                    self._update_stamp_failed = True
+                    self.log(AUTO_UPDATE_STAMP_LOG)
+                return
+            self._update_stamp_failed = False
+            try:
+                self.queue_update()
+            except (Error, OSError) as error:
+                self.log(AUTO_UPDATE_FAILED_LOG % (str(error) if isinstance(error, Error)
+                                                   else 'the worker could not be started', hours))
+                return
+            self.log(AUTO_UPDATE_LOG % hours)
+        except (Error, OSError, ValueError, TypeError):
+            pass
 
     def core_usage(self):
         """The running core's identity and resident bytes, as System.core_usage() proves them, or None.
@@ -5489,6 +5596,7 @@ class Manager:
                 atomic_write(self.backup_warning_file, BACKUP_INTEGRITY_WARNING.encode())
             return self.publish_status(settings, active, error=rescue_error + str(error))
         result = self._watchdog_tick()
+        self.auto_update_tick(self.settings())
         self.proxy_tick()
         self.mirror_backup()
         result['backup_warning'] = BACKUP_WARNING if self.backup_warning_file.exists() or self.proxy_warning_file.exists() else ''
@@ -5719,7 +5827,7 @@ class Manager:
                         'device_mode', 'device_list', 'capture_interfaces', 'mixed_port', 'socks_port',
                         'allow_lan', 'bind_address', 'tun_stack', 'tun_mtu', 'tcp_redirect',
                         'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group', *SCENE_SERVER_FIELDS,
-                        *DNS_SERVER_FIELDS):
+                        *DNS_SERVER_FIELDS, 'sub_auto_update', 'sub_update_hours'):
                 if key in value:
                     settings[key] = value[key]
             # Only a post that states the scene or a switch beside it decides
@@ -5737,6 +5845,22 @@ class Manager:
                 port = current.rsplit(':', 1)[-1] if ':' in current else str(CONTROLLER_PORT)
                 host = '0.0.0.0' if value['dashboard_any'] else '127.0.0.1'
                 settings['controller'] = host + ':' + port
+            stored = self.settings()
+
+            def schedule(source):
+                return (source.get('sub_auto_update') is True,
+                        source.get('sub_update_hours', SUB_UPDATE_HOURS_DEFAULT))
+            # A store from before the schedule existed holds neither key, and
+            # the page then posts "off, 24 hours": that is no change.
+            if (schedule(settings) != schedule(stored)
+                    and all(settings.get(key) == stored.get(key)
+                            for key in settings.keys() | stored.keys() if key not in SUB_UPDATE_KEYS)):
+                # Only the schedule changed, which the watchdog reads from the
+                # settings every tick: nothing is rendered from it, so the
+                # core and its connections are left running.
+                self.write_settings(settings)
+                return self._mirrored_result({'applied': False,
+                                              'scheduled': settings.get('sub_auto_update') is True})
             if self.source_file.exists():
                 return self.apply(self.source_file.read_bytes(), settings)
             base = {"proxies": [], "proxy-groups": [], "rules": ["MATCH,DIRECT"]}

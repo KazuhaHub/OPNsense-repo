@@ -62,6 +62,11 @@
         <dns_scene_cn type="TextField"/>
         <dns_scene_global type="TextField"/>
         <dns_scene_bootstrap type="TextField"/>
+        <!-- Absent from a backup taken before the schedule existed; the import
+             then keeps the schedule the restored box already has, and a box
+             that has none does not refresh on its own. -->
+        <sub_auto_update type="TextField"/>
+        <sub_update_hours type="TextField"/>
         <dns_override type="TextField"/>
         <tcp_redirect type="TextField"/>
         <!-- Absent from a backup taken before the setting existed; the import

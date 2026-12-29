@@ -133,6 +133,9 @@ $(function () {
                 && ((s.dns_scope || 'all') !== 'captured' || !!s.router_dns || !!s.dns_override || !s.dns_scene_group));
             /* One from before the declaration existed has none. */
             $('#ipv6_clients_restricted').prop('checked', s.ipv6_clients_restricted === true);
+            /* One from before the schedule existed refreshes only by hand. */
+            $('#sub_auto_update').prop('checked', s.sub_auto_update === true);
+            $('#sub_update_hours').val(s.sub_update_hours === undefined || s.sub_update_hours === null ? '' : s.sub_update_hours);
             /* A stored value fills the box; the placeholder already shows the
                default, so an empty box reads as "whatever the default is". */
             ['mixed_port', 'socks_port', 'tun_mtu', 'bind_address'].forEach(function (field) {
@@ -549,6 +552,11 @@ $(function () {
             /* Sent apart from the flags: the controller keeps the stored
                declaration when a post leaves it out. */
             ipv6_clients_restricted: $('#ipv6_clients_restricted').is(':checked') ? 1 : 0,
+            /* So is the subscription schedule. */
+            sub_auto_update: $('#sub_auto_update').is(':checked') ? 1 : 0,
+            /* A number box reads as empty when what was typed is no number;
+               that must be refused, not taken for the default. */
+            sub_update_hours: $('#sub_update_hours')[0].validity.badInput ? 'invalid' : $('#sub_update_hours').val(),
             device_list: $('#device_list').val(),
             capture_interfaces: ($('#capture_interfaces').val() || []).join(','),
             dns_default: $('#dns_default').val(),
@@ -563,7 +571,7 @@ $(function () {
          'allow_lan', 'tcp_redirect'].forEach(function (flag) {
             payload.settings[flag] = $('#' + flag).is(':checked') ? 1 : 0;
         });
-        call(api.set, payload, '{{ lang._('Settings saved. The configuration was regenerated from the stored subscription.') }}', $(this));
+        call(api.set, payload, '{{ lang._('Settings saved. The configuration was regenerated from the stored subscription, unless only the update schedule changed.') }}', $(this));
         $('#secret,#subscription_url').val('');
         $('#clear_url').prop('checked', false);
     });
@@ -688,6 +696,24 @@ $(function () {
                     </td>
                 </tr>
                 <tr>
+                    <td><a id="help_for_sub_auto_update" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Automatic subscription update') }}</td>
+                    <td>
+                        <input type="checkbox" id="sub_auto_update">
+                        <div class="hidden" data-for="help_for_sub_auto_update">
+                            {{ lang._('Fetches and applies the subscription on the interval below, the same way the Fetch and apply subscription button does: a download that fails or does not validate keeps the configuration in use. Off unless switched on here. It runs while the service runs and needs no cron job; an update made by hand or by a cron job of your own restarts the interval, so the two never fetch twice. Switching it on fetches within seconds when no update was attempted during the last interval.') }}
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <td><a id="help_for_sub_update_hours" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Update interval (hours)') }}</td>
+                    <td>
+                        <input type="number" class="form-control" id="sub_update_hours" min="1" max="720" step="1" placeholder="24">
+                        <div class="hidden" data-for="help_for_sub_update_hours">
+                            {{ lang._('Whole hours between automatic updates, from 1 to 720 (30 days); empty means 24. Counted from the last attempt, successful or not, so a failed update is tried again one interval later. Each successful update restarts the core, which resets open proxied connections.') }}
+                        </div>
+                    </td>
+                </tr>
+                <tr>
                     <td><a id="help_for_secret" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Dashboard secret') }}</td>
                     <td>
                         <input type="password" class="form-control" id="secret" autocomplete="new-password" placeholder="{{ lang._('Leave empty to keep the current secret') }}">
@@ -717,7 +743,7 @@ $(function () {
                     <td>
                         <button type="button" class="btn btn-default mihomo-action" data-action="subUpdate" data-done="{{ lang._('Subscription update queued. Check its status below.') }}">{{ lang._('Fetch and apply subscription') }}</button>
                         <div class="hidden" data-for="help_for_fetch">
-                            {{ lang._('Schedule recurring updates in System → Settings → Cron using Renew mihomo Subscription. HTTP 4xx responses stop immediately; only timeouts and HTTP 5xx responses permit retries or proxy fallback.') }}
+                            {{ lang._('Fetches the subscription now. Recurring updates are set with Automatic subscription update above. HTTP 4xx responses stop immediately; only timeouts and HTTP 5xx responses permit retries or proxy fallback.') }}
                         </div>
                     </td>
                 </tr>
