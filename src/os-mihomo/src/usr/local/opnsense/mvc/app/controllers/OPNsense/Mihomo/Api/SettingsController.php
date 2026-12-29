@@ -132,6 +132,21 @@ class SettingsController extends ApiControllerBase
             $restricted = filter_var($given['ipv6_clients_restricted'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
             $payload['ipv6_clients_restricted'] = $restricted ?? $given['ipv6_clients_restricted'];
         }
+        /* Nor has the subscription schedule: a page or script that does not
+           post it keeps the stored one, and nothing stored means off. The
+           switch is read strictly, as above. An empty period is the default
+           rather than zero, and one that is no whole number is passed through
+           for the backend to refuse by name. */
+        if (isset($given['sub_auto_update'])) {
+            $automatic = filter_var($given['sub_auto_update'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            $payload['sub_auto_update'] = $automatic ?? $given['sub_auto_update'];
+        }
+        if (isset($given['sub_update_hours'])) {
+            $hours = is_scalar($given['sub_update_hours']) && !is_bool($given['sub_update_hours'])
+                ? trim((string)$given['sub_update_hours']) : null;
+            $payload['sub_update_hours'] = $hours === '' ? 24
+                : ($hours !== null && preg_match('/^[0-9]{1,4}$/', $hours) ? (int)$hours : $given['sub_update_hours']);
+        }
         foreach (self::LISTS as $field) {
             /* Commas and newlines both separate; an empty field inherits. */
             $payload[$field] = array_values(preg_split('/[\s,]+/', (string)($given[$field] ?? ''), -1, PREG_SPLIT_NO_EMPTY));
