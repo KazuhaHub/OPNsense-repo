@@ -133,6 +133,8 @@ $(function () {
                 && ((s.dns_scope || 'all') !== 'captured' || !!s.router_dns || !!s.dns_override || !s.dns_scene_group));
             /* One from before the declaration existed has none. */
             $('#ipv6_clients_restricted').prop('checked', s.ipv6_clients_restricted === true);
+            /* One from before the choice existed goes direct after an exit. */
+            $('#exit_block').prop('checked', s.exit_block === true);
             /* One from before the schedule existed refreshes only by hand. */
             $('#sub_auto_update').prop('checked', s.sub_auto_update === true);
             $('#sub_update_hours').val(s.sub_update_hours === undefined || s.sub_update_hours === null ? '' : s.sub_update_hours);
@@ -552,7 +554,8 @@ $(function () {
             /* Sent apart from the flags: the controller keeps the stored
                declaration when a post leaves it out. */
             ipv6_clients_restricted: $('#ipv6_clients_restricted').is(':checked') ? 1 : 0,
-            /* So is the subscription schedule. */
+            /* So are the choice after an exit and the subscription schedule. */
+            exit_block: $('#exit_block').is(':checked') ? 1 : 0,
             sub_auto_update: $('#sub_auto_update').is(':checked') ? 1 : 0,
             /* A number box reads as empty when what was typed is no number;
                that must be refused, not taken for the default. */
@@ -709,7 +712,7 @@ $(function () {
                     <td>
                         <input type="number" class="form-control" id="sub_update_hours" min="1" max="720" step="1" placeholder="24">
                         <div class="hidden" data-for="help_for_sub_update_hours">
-                            {{ lang._('Whole hours between automatic updates, from 1 to 720 (30 days); empty means 24. Counted from the last attempt, successful or not, so a failed update is tried again one interval later. A subscription that has changed is applied by restarting the core, which resets open proxied connections; one that has not changed leaves the core running.') }}
+                            {{ lang._('Whole hours between automatic updates, from 1 to 720 (30 days); empty means 24. Counted from the last attempt, successful or not, so a failed update is tried again one interval later. A subscription that has changed is loaded into the running core, which keeps open connections, or applied by a restart when the core cannot take it that way; one that has not changed leaves the core running.') }}
                         </div>
                     </td>
                 </tr>
@@ -828,6 +831,15 @@ $(function () {
                             {{ lang._('Send captured IPv4 TCP to Mihomo through a firewall redirect instead of the gVisor TUN. The TUN caps each TCP connection at about 20 KB in flight, which on Wi-Fi limits a single download to a few tens of Mbps; the redirect uses the kernel TCP stack instead. UDP, QUIC, DNS and IPv6 stay on the TUN, and TCP falls back to the TUN whenever the redirect is not ready.') }}<br>
                             {{ lang._('Firewall rules see redirected TCP as addressed to 127.0.0.1 port 7894. Block rules that match a destination host or port no longer apply to captured TCP, and pass rules limited to destination hosts or ports no longer match it, so it falls to the default block. A LAN rule that sets a gateway still matches and sends the redirected connection toward that gateway, where it is lost. Before enabling this, place a rule without a gateway that passes TCP from the captured sources to 127.0.0.1 port 7894 above any such rules, or keep those sources out of capture.') }}<br>
                             {{ lang._('Mihomo keeps some redirected connections open after the device has gone: once one side of a connection has finished, it waits for the other side without a time limit. Once a minute the watchdog closes those whose device socket is closed, and those half-closed in either direction without any data for five minutes, dropping the device socket with tcpdrop where the server finished first; the status shows how many it closed since the core started.') }}
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <td><a id="help_for_exitblock" href="#" class="showhelp"><i class="fa fa-info-circle"></i></a> {{ lang._('Block captured devices when Mihomo exits') }}</td>
+                    <td><input type="checkbox" id="exit_block">
+                        <div class="hidden" data-for="help_for_exitblock">
+                            {{ lang._('Default off: when Mihomo exits unexpectedly, captured devices go out directly until it is back. Turn this on to block their Internet access instead, and their queries to the router DNS where Mihomo answers those, for as long as it is away, even when it is no longer restarted automatically. Local networks and this router stay reachable. An explicit Stop always sends them out directly.') }}<br>
+                            {{ lang._('Restarts Mihomo makes itself, for new settings, a WAN change or an update the running core cannot take, always block captured devices until it is back, at most for a minute each, whatever is chosen here.') }}
                         </div>
                     </td>
                 </tr>

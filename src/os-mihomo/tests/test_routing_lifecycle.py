@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -20,13 +21,44 @@ class RoutingSystem(FakeSystem):
         self.fail_stop_after_dead = 0
         self.fail_spawn_after_alive = 0
         self.fail_destroy = False
+        # The temporary block of captured devices, and each time they were
+        # neither captured nor blocked with a core meant to run.
+        self.holding = False
+        self.blocked = False
+        self.fail_hold = False
+        self.direct = []
 
     def routing(self, action):
         self.events.append('routing-' + action)
         if action != 'refresh':
+            if action == 'disable' and (self.routing_active or self.blocked):
+                self.direct.append(len(self.events))
             self.routing_active = action == 'enable'
-            m.atomic_write(self.state / 'routing-state.json',
-                           json.dumps({'active': self.routing_active}).encode())
+            self.blocked = False
+            self.journal()
+
+    def journal(self):
+        m.atomic_write(self.state / 'routing-state.json', json.dumps(dict(
+            {'active': self.routing_active}, **({'hold': {'until': time.monotonic() + 30, 'dns': False}} if self.blocked else {}))).encode())
+
+    def hold(self):
+        self.holding = False
+        if self.fail_hold or not (self.routing_active or self.blocked):
+            return False
+        self.events.append('hold')
+        self.routing_active, self.blocked, self.holding = False, True, True
+        self.journal()
+        return True
+
+    def renew_hold(self):
+        self.events.append('renew')
+
+    def release_hold(self):
+        self.events.append('release')
+        self.holding = False
+        blocked, self.blocked = self.blocked, False
+        if blocked and not self.routing_active:
+            self.journal()
 
     def start(self, config, transparent):
         super().start(config, transparent)
@@ -39,7 +71,8 @@ class RoutingSystem(FakeSystem):
         self.routing('enable')
 
     def stop(self):
-        self.routing('disable')
+        if not self.holding:
+            self.routing('disable')
         super().stop()
         if self.fail_stop_after_dead:
             self.fail_stop_after_dead -= 1
@@ -47,7 +80,8 @@ class RoutingSystem(FakeSystem):
             raise m.Error('Injected routing cleanup failure after stopping the core.')
 
     def destroy_tun(self):
-        self.routing('disable')
+        if not self.holding:
+            self.routing('disable')
         super().destroy_tun()
         if self.fail_destroy:
             raise m.Error('Injected state cleanup failure after removing capture.')
@@ -868,8 +902,8 @@ class Ipv6ScopeChangeTests(unittest.TestCase):
         status = self.tick()
         events = self.system.events
         # The redirect goes with capture before the core stops, the zone comes
-        # only once the new core answers: captured devices always have DNS.
-        self.assertLess(events.index('routing-disable'), events.index('stop'))
+        # only once the new core answers: captured devices are blocked between.
+        self.assertLess(events.index('hold'), events.index('stop'))
         self.assertLess(events.index('start-transparent'), events.index('dns-on'))
         self.assertEqual(lives + 1, self.system.lives)
         self.assertEqual((True, 'all', False, m.IPV6_NOTE),
@@ -882,7 +916,7 @@ class Ipv6ScopeChangeTests(unittest.TestCase):
         self.assertNotIn('dns-probe', events[events.index('stop'):])
         log = self.log()
         self.assertTrue(log[-3].endswith(m.IPV6_MOVE_LOGS[True]))
-        self.assertTrue(log[-2].endswith(m.DNS_WITHDRAWN_LOG % 'the DNS scope changed'))
+        self.assertTrue(log[-2].endswith(m.HOLD_LOG))
         self.assertTrue(log[-1].endswith(m.IPV6_MOVED_LOG % 'every device'))
         # Every device stays put: no probe, no restart.
         self.system.events.clear()
@@ -1021,7 +1055,7 @@ class Ipv6ScopeChangeTests(unittest.TestCase):
                          (status['dns_active'], status['dns_scope'], status['dns_redirect'], status['dns_note']))
         self.assertTrue(self.system.forwarded)
         self.assertFalse(successor.scope_move_file.exists())
-        self.assertTrue(self.log()[-2].endswith(m.IPV6_FINISH_LOG))
+        self.assertTrue(self.log()[-3].endswith(m.IPV6_FINISH_LOG))
         self.assertTrue(self.log()[-1].endswith(m.IPV6_MOVED_LOG % 'every device'))
         # So a crash now restores direct DNS.
         self.system.alive = False

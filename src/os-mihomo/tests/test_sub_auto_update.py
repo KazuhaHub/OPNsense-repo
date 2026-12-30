@@ -348,16 +348,14 @@ class UnchangedSubscriptionTests(ScheduleCase):
         changed = SUBSCRIPTION + b'# one more line\n'
         result = self.update(changed, automatic=True)
         self.assertTrue(result['applied'])
-        self.assertIn('stop', self.system.events)
-        self.assertIn('start-transparent', self.system.events)
+        self.assertIn('validate', self.system.events)
         self.assertEqual(changed, self.manager.source_file.read_bytes())
         self.assertNotIn(m.AUTO_UPDATE_UNCHANGED_LOG, self.sub_log())
 
-    def test_a_manual_update_of_an_unchanged_subscription_is_applied_as_before(self):
+    def test_a_manual_update_of_an_unchanged_subscription_is_applied_again(self):
         result = self.update()
         self.assertTrue(result['applied'])
-        self.assertIn('stop', self.system.events)
-        self.assertIn('start-transparent', self.system.events)
+        self.assertIn('validate', self.system.events)
 
     def test_an_unchanged_subscription_is_applied_while_no_core_runs(self):
         # Nothing is restarted then, so there is nothing to spare.

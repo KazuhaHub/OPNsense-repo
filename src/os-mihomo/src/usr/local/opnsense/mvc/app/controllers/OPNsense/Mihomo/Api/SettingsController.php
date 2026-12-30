@@ -132,6 +132,11 @@ class SettingsController extends ApiControllerBase
             $restricted = filter_var($given['ipv6_clients_restricted'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
             $payload['ipv6_clients_restricted'] = $restricted ?? $given['ipv6_clients_restricted'];
         }
+        /* Nor has blocking captured devices after an exit, read as strictly. */
+        if (isset($given['exit_block'])) {
+            $blocked = filter_var($given['exit_block'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            $payload['exit_block'] = $blocked ?? $given['exit_block'];
+        }
         /* Nor has the subscription schedule: a page or script that does not
            post it keeps the stored one, and nothing stored means off. The
            switch is read strictly, as above. An empty period is the default

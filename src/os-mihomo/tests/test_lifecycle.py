@@ -29,6 +29,8 @@ class LifecycleHookTests(unittest.TestCase):
 from pathlib import Path
 with Path(os.environ['TEST_CALLS']).open('a') as stream:
     stream.write('control ' + ' '.join(sys.argv[2:]) + '\\n')
+if sys.argv[2:3] == [os.environ.get('TEST_FAIL_CONTROL')]:
+    raise SystemExit(3)
 if sys.argv[2:3] == ['reconcile-backup'] and os.environ.get('TEST_FAIL_RECONCILE') == '1':
     raise SystemExit(1)
 ''')
@@ -121,6 +123,14 @@ with Path(os.environ['TEST_CALLS']).open('a') as stream:
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(['os-ddclient', 'os-other'], json.loads(self.plugins.read_text()))
         self.assertEqual(1, self.calls.read_text().count('register remove os-mihomo'))
+
+    def test_a_manager_that_cannot_stop_leaves_no_block_behind(self):
+        for upgrade, action in ((False, 'remove'), (True, 'suspend')):
+            with self.subTest(action=action):
+                self.calls.write_text('')
+                self.env['TEST_FAIL_CONTROL'] = action
+                self.assertEqual(3, self.run_hook('+PRE_DEINSTALL', upgrade).returncode)
+                self.assertEqual(['control ' + action, 'control disable'], self.calls.read_text().splitlines())
 
     def test_post_deinstall_restarts_unbound_only_after_removing_a_remnant(self):
         for name in ('usr/local/bin/flock', 'usr/local/sbin/unbound-control'):

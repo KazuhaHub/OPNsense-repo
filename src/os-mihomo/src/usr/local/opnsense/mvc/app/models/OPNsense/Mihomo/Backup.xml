@@ -67,6 +67,9 @@
              that has none does not refresh on its own. -->
         <sub_auto_update type="TextField"/>
         <sub_update_hours type="TextField"/>
+        <!-- Absent from a backup taken before the setting existed; the import
+             then keeps the choice the restored box already has. -->
+        <exit_block type="TextField"/>
         <dns_override type="TextField"/>
         <tcp_redirect type="TextField"/>
         <!-- Absent from a backup taken before the setting existed; the import

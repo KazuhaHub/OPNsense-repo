@@ -24,6 +24,17 @@ from route_control import (IFNAME, RESERVE_ATTEMPTS, RESERVE_BACKOFF,
 LIMIT = 4 * 1024 * 1024
 MAX_CONFIG = 16 * 1024 * 1024
 MAX_STATES = 64 * 1024 * 1024
+# How long captured sources stay blocked when nothing ends or renews the hold:
+# longer than a core takes to come back, short enough to sit out.
+HOLD_SECONDS = 60
+# Firewall states are dropped one command each. What a busy router has too many
+# of to drop while captured sources wait is continued by the next refreshes.
+# Answered queries leave states only a client reusing the same port could use,
+# so a hold, which devices wait for, spends little on those to the router.
+HOLD_DNS_BUDGET = 2
+SETTLE_BUDGET = 10
+SETTLE_REFRESH_BUDGET = 3
+SETTLE_SECONDS = 600
 ROUTE_LIMIT = 8192
 DEVICE_LIMIT = 128
 DETAIL = 512
@@ -203,6 +214,78 @@ def capture_states(text, fib, tun):
     return list(dict.fromkeys(result))
 
 
+def inbound_flows(text, translated=False):
+    """Yield the inbound TCP and UDP states: identifier, creator, interface, protocol, ends and text.
+
+    The ends are (address, port) pairs, the source first. PF prints an inbound
+    state as "destination <- source", and one it translated, which is yielded
+    only when asked for, with the original destination in parentheses.
+    """
+    if len(text.encode()) > MAX_STATES:
+        raise RoutingError('The firewall state table exceeds its supported limit.')
+    for block in re.split(r'(?m)(?=^\S)', text):
+        headline = block.splitlines()[0] if block else ''
+        found = re.fullmatch(r'\S+\s+(tcp|udp)\s+(\S+)(\s+\(\S+\))?\s+<-\s+(\S+)\s+\S+\s*', headline)
+        if found is None or (found.group(3) and not translated):
+            continue
+        origin = re.search(r'(?m)^\s+origif:\s+(\S+)\s*$', block)
+        identifier = re.search(
+            r'\bid:\s+([0-9a-fA-F]{16})\s+creatorid:\s+([0-9a-fA-F]{8})\b', block)
+        ends = [state_endpoint(value) for value in (found.group(4), found.group(2))]
+        if origin is None or identifier is None or None in ends:
+            continue
+        creator = identifier.group(2).lower()
+        yield (identifier.group(1).lower() + '/' + creator, creator, origin.group(1),
+               found.group(1), ends[0], ends[1], block)
+
+
+def state_endpoint(value):
+    """One printed state end as (address, port), or None."""
+    found = re.fullmatch(r'(.+)\[([0-9]{1,5})\]', value) or re.fullmatch(r'([0-9.]+):([0-9]{1,5})', value)
+    if found is None:
+        return None
+    try:
+        return ipaddress.ip_address(found.group(1).split('%')[0]), int(found.group(2))
+    except ValueError:
+        return None
+
+
+def direct_states(text, sources, local):
+    """Select the flows captured sources opened directly before capture took them.
+
+    A state outlives the rules, so a connection opened while capture was away
+    would stay on the ordinary route for good. sources maps each interface to
+    its captured networks and local lists the destinations capture leaves
+    alone. A state with a routing table or a gateway of its own was placed by
+    the capture or by an administrator's policy, and is not one of these. Each
+    outbound partner comes right before its inbound side: while it lives, a
+    reply can re-create that side.
+    """
+    inbound, partners = [], {}
+    for identifier, creator, interface, protocol, source, target, block in inbound_flows(text):
+        if (not any(source[0] in net for net in sources.get(interface, ()))
+                or any(target[0] in net for net in local)
+                or re.search(r'\b(?:rtable|route-to|reply-to|dup-to|gateway):\s', block)):
+            continue
+        partners[(creator, protocol, source, target)] = []
+        inbound.append((identifier, partners[(creator, protocol, source, target)]))
+    if not inbound:
+        return []
+    for block in re.split(r'(?m)(?=^\S)', text):
+        # The address in parentheses is the source before outbound NAT.
+        found = re.fullmatch(r'\S+\s+(tcp|udp)\s+(\S+)(?:\s+\((\S+)\))?\s+->\s+(\S+)\s+\S+\s*',
+                             block.splitlines()[0] if block else '')
+        identifier = re.search(
+            r'\bid:\s+([0-9a-fA-F]{16})\s+creatorid:\s+([0-9a-fA-F]{8})\b', block) if found else None
+        if identifier is None:
+            continue
+        partner = partners.get((identifier.group(2).lower(), found.group(1),
+                                state_endpoint(found.group(3) or found.group(2)), state_endpoint(found.group(4))))
+        if partner is not None:
+            partner.append(identifier.group(1).lower() + '/' + identifier.group(2).lower())
+    return list(dict.fromkeys(value for identifier, partner in inbound for value in (*partner, identifier)))
+
+
 def valid_redirect_port(value):
     """A loopback TCP redirect port: an integer listener port other than DNS."""
     return type(value) is int and 1 <= value <= 65535 and value != 53
@@ -322,6 +405,9 @@ class TunPolicyRouting:
     # The same opt-in, independent of the TCP one, for a core that answers
     # DNS the captured sources address to the router itself.
     DNS_REDIRECT = False
+    # Adapters whose manager blocks the captured flows while it replaces the
+    # core opt in; the others keep exactly their anchor, commands and record.
+    HOLD = False
 
     def __init__(self, root=Path('/'), run=None, delay=None):
         required = (self.STATE, self.TUN, self.ANCHOR, self.LABEL,
@@ -400,6 +486,13 @@ class TunPolicyRouting:
             for field in ('tcp_redirect_port', 'dns_redirect_port'):
                 if field in record and not valid_redirect_port(record[field]):
                     raise ValueError
+            held = record.get('hold')
+            if held is not None and (
+                    not isinstance(held, dict) or set(held) != {'until', 'dns'}
+                    or type(held['until']) not in (int, float) or not isinstance(held['dns'], bool)):
+                raise ValueError
+            if type(record.get('settling', 0)) not in (int, float):
+                raise ValueError
             pending_route = record.get('pending_route')
             if pending_route is not None:
                 if (not isinstance(pending_route, dict)
@@ -683,7 +776,8 @@ class TunPolicyRouting:
         """Recognize only rules this adapter can generate, not a shared label."""
         line = re.sub(r'\s+', ' ', line.strip()).replace('to !<', 'to ! <')
         prefix = re.escape(self.PF_PREFIX)
-        names = r'local|sources_[0-9]+' + (r'|self' if self.DNS_REDIRECT else '')
+        names = (r'local|sources_[0-9]+' + (r'|self' if self.DNS_REDIRECT else '')
+                 + (r'|router' if self.HOLD else ''))
         table = re.fullmatch(
             r'table <(' + prefix + r'_(?:' + names + r'))> \{ (.+) \}',
             line)
@@ -695,6 +789,12 @@ class TunPolicyRouting:
                     for value in values)
             except ValueError:
                 return False
+        if self.HOLD and re.fullmatch(
+                r'block drop in quick on ' + IFNAME.pattern.rstrip('\\Z')
+                + r' (?:inet|inet6) proto (?:tcp|udp) from <' + prefix + r'_sources_[0-9]+> to <'
+                + prefix + r'_router> port (?:= )?(?:53|domain) label "'
+                + re.escape(self.hold_label()) + '"', line):
+            return True
         match = re.fullmatch(
             r'match in on (' + IFNAME.pattern.rstrip('\\Z') + r') '
             r'(inet|inet6) proto (tcp|udp) from <(' + prefix
@@ -1065,7 +1165,229 @@ class TunPolicyRouting:
             lines.extend(tables + translation + matches)
         return '\n'.join(lines) + '\n', interface_count, source_count
 
+    def hold_label(self):
+        return self.LABEL + '-hold'
+
+    def block_dns(self, settings):
+        """Whether the core answers DNS for captured sources, so a hold has to block theirs as well."""
+        return False
+
+    def blocks_on_exit(self):
+        """Whether the administrator wants captured sources blocked once the core exits."""
+        return False
+
+    def ensure_guard(self):
+        """Make sure a process outside the manager will end the hold, or raise."""
+        raise RoutingError('The routing adapter has no hold guard.')
+
+    def hold_expired(self, record):
+        # A deadline further away than a hold lasts is from before a reboot.
+        left = record['hold']['until'] - self.clock()
+        return not 0 < left <= HOLD_SECONDS
+
+    def router_dns_block(self, context, content):
+        """The rules that keep the sources of a policy from asking the router's own resolver."""
+        _, addresses = normalize_context(context, self.TUN)
+        own = [address for address in addresses
+               if not (address.is_loopback or address.is_link_local
+                       or address.is_multicast or address.is_unspecified)]
+        table = self.PF_PREFIX + '_router'
+        rules = []
+        for interface, family, sources in dict.fromkeys(re.findall(
+                r'(?m)^match in on (\S+) (inet6?) proto \S+ from <(\S+)> ', content)):
+            if any((address.version == 4) == (family == 'inet') for address in own):
+                rules += ['block drop in quick on %s %s proto %s from <%s> to <%s> port 53 label "%s"'
+                          % (interface, family, protocol, sources, table, self.hold_label())
+                          for protocol in ('tcp', 'udp')]
+        if not rules:
+            return ''
+        return '\n'.join(['table <%s> { %s }' % (table, ', '.join(sorted(
+            '%s/%d' % (address, address.max_prefixlen) for address in own)))] + rules) + '\n'
+
+    def capture_default(self, family, blocked=False):
+        """The private table's default: into the TUN, or nowhere while a hold lasts."""
+        return {'family': family, 'destination': '0.0.0.0/0' if family == 4 else '::/0',
+                'scope': '', 'gateway': 'interface', 'interface': 'lo0' if blocked else self.TUN,
+                'flags': '', 'discard': 'blackhole' if blocked else ''}
+
+    def hold(self, record, renew=True):
+        """Keep what capture was taking from going out directly until capture returns.
+
+        The capture rules stay, but their routing table leads nowhere, so the
+        same flows are held as were captured and an administrator's rule with
+        a gateway still wins. Local networks and the router itself stay
+        reachable, except the router's resolver where the core was answering
+        for it. It lasts HOLD_SECONDS unless the manager renews it, and
+        ensure_guard() ends it when nothing else does. Asked without a capture
+        to replace, this changes nothing, unless an exited core is to block.
+        """
+        captured = record['active'] or bool(record.get('hold'))
+        if not captured and record.get('resume') is not True and not self.blocks_on_exit():
+            return self.status(record)
+        inputs = self.routing_inputs()
+        if inputs is None:
+            return self.disable(record)
+        settings, context, ipv6_enabled = inputs
+        families = {4, 6} if ipv6_enabled else {4}
+        system = self.routes(0)
+        native = {key: route for key, route in system.items() if route['interface'] != self.TUN}
+        self.allocate(record)
+        content, interface_count, _ = self.policy(settings, context, native, families, record['fib'])
+        if not interface_count:
+            return self.disable(record)
+        dns = self.block_dns(settings)
+        if dns:
+            content += self.router_dns_block(context, content)
+        fingerprint = hashlib.sha256(json.dumps([content, native], sort_keys=True).encode()).hexdigest()
+        self.ensure_guard()
+        held = record.get('hold')
+        until = self.clock() + HOLD_SECONDS if renew or held is None else held['until']
+        if (held is not None and not record['active'] and not record['pending']
+                and fingerprint == record.get('fingerprint') and self.check_anchor().strip()):
+            record['hold'] = {'until': until, 'dns': dns}
+            self.save(record)
+            return self.status(record)
+        record['hold'] = {'until': until, 'dns': dns}
+        record.update(active=False, pending=True, resume=False,
+                      interface_count=0, source_count=0)
+        self.save(record)
+        desired = dict(native)
+        for family in families:
+            default = self.capture_default(family, blocked=True)
+            desired[route_key(default)] = default
+        unsettled = False
+        try:
+            self.sync(record, desired, native=system)
+        except RoutingError:
+            # The table may still lead into the TUN, which the core takes
+            # along, or nowhere. Only an ordinary default lets anything out.
+            live = self.routes(record['fib'])
+            for family in families:
+                default = live.get(route_key(self.capture_default(family)))
+                if default is not None and default['interface'] != self.TUN and not default['discard']:
+                    raise
+            unsettled = True
+        self.anchor(content)
+        # Captured flows need no look: they keep the private table and now
+        # lead nowhere. Dropping each would keep every device waiting for
+        # seconds on a busy router. They meet the next core, or disable()
+        # drops them. Queries to the router's resolver do need one, and so do
+        # flows opened directly when no capture came before this.
+        if dns:
+            states = self.command(
+                ['/sbin/pfctl', '-ss', '-vv'], limit=MAX_STATES).stdout.decode(errors='strict')
+            self.drop_states(self.held_dns_states(content, states), HOLD_DNS_BUDGET)
+        if not captured:
+            record.pop('settling', None)
+            self.settle(record, content, SETTLE_BUDGET)
+        # A route change or a collision still to be settled stays journaled.
+        record.update(pending=unsettled or 'pending_route' in record or bool(record.get('pf_collision')),
+                      fingerprint=fingerprint)
+        self.save(record)
+        return self.status(record)
+
+    def renew(self, record):
+        """Extend a hold that has not ended; never begin one."""
+        if record.get('hold') and not self.hold_expired(record):
+            record['hold']['until'] = self.clock() + HOLD_SECONDS
+            self.save(record)
+        return self.status(record)
+
+    def release(self, record):
+        """End a hold: capture alone when it is back, the ordinary route otherwise."""
+        if record.get('hold') is None:
+            return self.status(record)
+        if record['active'] and (self.core_alive() or self.blocks_on_exit()):
+            return self.enable(record, refresh=True, release=True)
+        try:
+            return self.disable(record)
+        finally:
+            # Nobody asked for capture to end, so the next refresh with a core
+            # alive brings it back. A stop clears this.
+            record['resume'] = True
+            self.save(record)
+
+    def withdraw(self, record):
+        """Give capture up: into the hold it belongs to while that lasts, else to the ordinary route."""
+        if self.HOLD and record.get('hold') and not self.hold_expired(record):
+            with contextlib.suppress(RoutingError, OSError, UnicodeError):
+                return self.hold(record, renew=False)
+        return self.disable(record)
+
+    def guard_step(self, leave=lambda: None):
+        """End a hold past its deadline; whether no hold is left to watch.
+
+        leave runs under the routing lock then, so no hold begins between.
+        """
+        with self.locked() as record:
+            if record.get('hold') and self.hold_expired(record):
+                self.release(record)
+            if record.get('hold'):
+                return False
+            leave()
+            return True
+
+    def drop_states(self, identifiers, budget):
+        """Drop states one by one for at most budget seconds; whether all of them went."""
+        end = self.clock() + budget
+        for identifier in identifiers:
+            if self.clock() >= end:
+                return False
+            self.command(['/sbin/pfctl', '-k', 'id', '-k', identifier])
+        return True
+
+    def settle(self, record, content, budget):
+        """Bring the states from before a policy just loaded in line with it.
+
+        Its sources lose what they had opened directly, and sources it no
+        longer has lose what a hold left captured. What does not fit the
+        budget, or fails, is journaled for the next refreshes and never costs
+        the policy itself.
+        """
+        done = False
+        with contextlib.suppress(RoutingError, OSError, UnicodeError):
+            ports = {record[field] for field in ('tcp_redirect_port', 'dns_redirect_port') if field in record}
+            done = self.drop_states(self.unsettled_states(content, record['fib'], ports), budget)
+        if done:
+            record.pop('settling', None)
+        else:
+            record.setdefault('settling', self.clock() + SETTLE_SECONDS)
+
+    def unsettled_states(self, content, fib, ports):
+        prefix = re.escape(self.PF_PREFIX)
+        tables = {name: [ipaddress.ip_network(value) for value in values.split(', ')]
+                  for name, values in re.findall(
+                      r'(?m)^table <(' + prefix + r'_(?:local|sources_[0-9]+))> \{ (.*) \}$', content)}
+        sources = {interface: tables[name] for interface, name in re.findall(
+            r'(?m)^match in on (\S+) \S+ proto \S+ from <(\S+)> ', content)}
+        states = self.command(
+            ['/sbin/pfctl', '-ss', '-vv'], limit=MAX_STATES).stdout.decode(errors='strict')
+        private = re.compile(r'\brtable:\s+%d\b' % fib)
+        dropped = [identifier for identifier, _, interface, _, source, target, block
+                   in inbound_flows(states, translated=True)
+                   if (private.search(block) or str(target[0]) == '127.0.0.1' and target[1] in ports)
+                   and not any(source[0] in net for net in sources.get(interface, ()))]
+        return dropped + direct_states(states, sources, tables[self.PF_PREFIX + '_local'])
+
+    def held_dns_states(self, content, states):
+        """The router DNS states of the sources a hold has just blocked."""
+        prefix = re.escape(self.PF_PREFIX)
+        tables = {name: [ipaddress.ip_network(value) for value in values.split(', ')]
+                  for name, values in re.findall(
+                      r'(?m)^table <(' + prefix + r'_(?:router|sources_[0-9]+))> \{ (.*) \}$', content)}
+        sources = {interface: tables[name] for interface, name in re.findall(
+            r'(?m)^block drop in quick on (\S+) \S+ proto \S+ from <(\S+)> to <\S+> port 53 ', content)}
+        return [identifier for identifier, _, interface, _, source, target, _ in inbound_flows(states)
+                if target[1] == 53 and any(target[0] in net for net in tables.get(self.PF_PREFIX + '_router', ()))
+                and any(source[0] in net for net in sources.get(interface, ()))]
+
     def disable(self, record):
+        held = record.get('hold') is not None
+        if held:
+            # Over, but journaled until its rules are really gone: its guard
+            # and every refresh retry a clean-up that fails here.
+            record['hold']['until'] = 0
+        record.pop('settling', None)
         # Clearing the anchor and restoring routes are externally visible
         # mutations. Persist the recovery state before either can occur.
         record.update(active=False, pending=True, resume=False,
@@ -1076,13 +1398,19 @@ class TunPolicyRouting:
         anchor_error = None
         try:
             self.anchor('')
+            if held:
+                # Without its rules nothing is held any more. Whatever else
+                # fails below is pending, as after any stop.
+                record.pop('hold')
+                self.save(record)
         except (RoutingError, OSError, UnicodeError) as error:
             # Foreign anchor contents must remain intact. Restoring our FIB
             # default still removes capture without rewriting their rules.
             anchor_error = error
-            if port is not None or dns_port is not None:
+            if port is not None or dns_port is not None or held:
                 # A redirect needs no private FIB, so restoring the FIB alone
                 # would leave it sending traffic to a listener about to stop.
+                # Nor does the block of the router's resolver.
                 self.neutralize_sources()
         if record['fib'] is None:
             if anchor_error is not None:
@@ -1170,10 +1498,17 @@ class TunPolicyRouting:
             record['fib'] or 1)
         return interface_count > 0
 
-    def enable(self, record, refresh=False):
+    def enable(self, record, refresh=False, release=False):
         resume = refresh or record.get('resume') is True
+        captured = record['active']
         if refresh and not record['active']:
-            if record.get('resume') is True:
+            # Whoever replaces the core shuts the watchdog out, so a hold its
+            # refresh finds was left by an updater that died before it could
+            # arm the new core. One that disable() ended (until is 0) is
+            # only waiting to be cleaned up.
+            if record.get('resume') is True or (record.get('hold') or {}).get('until'):
+                # Arming that fails must leave the next refresh the same task.
+                record['resume'] = True
                 return self.enable(record)
             if record['pending']:
                 return self.disable(record)
@@ -1190,7 +1525,12 @@ class TunPolicyRouting:
             return self.status(record)
         record.pop('awaiting_sources', None)
         if not self.core_alive():
-            return self.disable(record)
+            if self.HOLD and captured and self.blocks_on_exit():
+                # The core died before its watchdog looked: what the watchdog
+                # would hold must not go out directly until it does.
+                with contextlib.suppress(RoutingError, OSError, UnicodeError):
+                    return self.hold(record)
+            return self.withdraw(record)
         inputs = self.routing_inputs()
         if inputs is None:
             return self.disable(record)
@@ -1216,16 +1556,17 @@ class TunPolicyRouting:
             redirect = None
         if not any(' to <%s_self> port 53 -> ' % self.PF_PREFIX in line for line in generated):
             dns_redirect = None
+        held = record.get('hold')
+        over = held is not None and (release or not held['dns'] or self.hold_expired(record))
+        if held is not None and not over:
+            # Until the manager releases the hold the router's resolver may
+            # still answer on its own. A redirected query never meets these.
+            content += self.router_dns_block(context, content)
         fingerprint = hashlib.sha256(
             json.dumps([content, native], sort_keys=True).encode()).hexdigest()
         desired = dict(native)
         for family in families:
-            default = {
-                'family': family,
-                'destination': '0.0.0.0/0' if family == 4 else '::/0',
-                'scope': '', 'gateway': 'interface', 'interface': self.TUN,
-                'flags': '', 'discard': '',
-            }
+            default = self.capture_default(family)
             desired[route_key(default)] = default
         if not interface_count:
             result = self.disable(record)
@@ -1238,7 +1579,7 @@ class TunPolicyRouting:
         except RoutingError:
             # Do not trust a no-op refresh after another owner changed rules.
             try:
-                self.disable(record)
+                self.withdraw(record)
             finally:
                 record['resume'] = resume
                 self.save(record)
@@ -1292,6 +1633,9 @@ class TunPolicyRouting:
                     # takes: an untranslated state would keep them on the
                     # router's resolver.
                     self.drop_untranslated_dns(content, states)
+                if self.HOLD and not captured:
+                    record.pop('settling', None)
+                    self.settle(record, content, SETTLE_BUDGET)
                 if redirect is None:
                     record.pop('tcp_redirect_port', None)
                 if dns_redirect is None:
@@ -1300,14 +1644,25 @@ class TunPolicyRouting:
                               fingerprint=fingerprint,
                               interface_count=interface_count,
                               source_count=source_count)
+                if over:
+                    record.pop('hold')
                 self.save(record)
             except (RoutingError, OSError, UnicodeError):
                 with contextlib.suppress(RoutingError, OSError, UnicodeError):
-                    self.disable(record)
+                    self.withdraw(record)
                 record['resume'] = resume
                 with contextlib.suppress(RoutingError, OSError, UnicodeError):
                     self.save(record)
                 raise
+        elif over:
+            record.pop('hold')
+            self.save(record)
+        if captured and 'settling' in record:
+            if 0 < record['settling'] - self.clock() <= SETTLE_SECONDS:
+                self.settle(record, content, SETTLE_REFRESH_BUDGET)
+            else:
+                record.pop('settling')
+            self.save(record)
         return self.status(record)
 
     @staticmethod
@@ -1319,9 +1674,13 @@ class TunPolicyRouting:
         for field in ('tcp_redirect_port', 'dns_redirect_port'):
             if field in record:
                 result[field] = record[field]
+        if 'hold' in record:
+            result['held'] = True
         return result
 
-    def execute(self, action):
+    @contextlib.contextmanager
+    def locked(self, blocking=True):
+        """The ownership record under the routing lock; None when it is taken and this may not wait."""
         self.state.mkdir(parents=True, exist_ok=True)
         lockpath = self.path(self.ROUTING_LOCK)
         lockpath.parent.mkdir(parents=True, exist_ok=True)
@@ -1334,14 +1693,31 @@ class TunPolicyRouting:
             try:
                 fcntl.flock(
                     stream,
-                    fcntl.LOCK_EX | (fcntl.LOCK_NB if action == 'refresh' else 0))
+                    fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:
+                yield None
+                return
+            yield self.load()
+
+    def execute(self, action):
+        with self.locked(blocking=action != 'refresh') as record:
+            if record is None:
                 return {'busy': True}
-            record = self.load()
             if action == 'status':
                 return self.status(record)
             if action == 'disable':
                 return self.disable(record)
+            if action == 'release':
+                return self.release(record)
+            if action == 'renew':
+                return self.renew(record)
+            if action == 'hold':
+                try:
+                    return dict({'held': False}, **self.hold(record))
+                except (RoutingError, OSError, UnicodeError):
+                    # Half a hold is none: the caller goes on without one.
+                    self.disable(record)
+                    raise
             try:
                 return self.enable(record, refresh=action == 'refresh')
             except (RoutingError, OSError, UnicodeError):

@@ -2,16 +2,18 @@
 """Apply Mihomo configuration to the shared TUN routing state machine."""
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
 import yaml
 from tun_policy_routing import (
-    DETAIL, DEVICE_LIMIT, IFNAME, LIMIT, MAX_CONFIG, MAX_STATES,
+    DETAIL, DEVICE_LIMIT, HOLD_SECONDS, IFNAME, LIMIT, MAX_CONFIG, MAX_STATES,
     RESERVE_ATTEMPTS, RESERVE_BACKOFF, ROUTE_LIMIT, RouteControlError,
     RoutingError, TunPolicyRouting, capture_states as shared_capture_states,
     failure, network, normalize_context as shared_normalize_context,
@@ -73,6 +75,8 @@ class Routing(TunPolicyRouting):
     ROUTING_LOCK = '/var/run/mihomo-routing.lock'
     TCP_REDIRECT = True
     DNS_REDIRECT = True
+    HOLD = True
+    GUARD_LOCK = '/var/run/mihomo-hold.lock'
     # The manager stamps the DNS verdict with the system-wide monotonic clock.
     clock = staticmethod(time.monotonic)
 
@@ -110,6 +114,68 @@ class Routing(TunPolicyRouting):
             raise RoutingError('Device routing requires real-address DNS responses.')
         self.config = config
         return settings, capture_scope(settings, context), config.get('ipv6') is True
+
+    def block_dns(self, settings):
+        return effective_dns_scope(settings, self.config, self.ipv6_reaching())[0] != 'off'
+
+    def blocks_on_exit(self):
+        try:
+            return json.loads(self.read(self.state / 'settings.json', b'{}')).get('exit_block') is True
+        except (RoutingError, ValueError, AttributeError):
+            return False
+
+    def guard_lock(self):
+        """The guard's lock when this process could take it, None while a guard lives."""
+        path = self.path(self.GUARD_LOCK)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'a')
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            stream.close()
+            return None
+        return stream
+
+    def ensure_guard(self):
+        """Start the process that ends an abandoned hold, unless one lives already.
+
+        The updater, the watchdog or both can die inside a hold, so its end
+        never depends on them alone. Callers hold the routing lock, and a
+        guard gives its own lock up only under it, so none can leave between
+        this look and the hold being recorded.
+        """
+        for attempt in range(60):
+            stream = self.guard_lock()
+            if stream is None:
+                return
+            stream.close()
+            if attempt == 0:
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'guard'],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, cwd='/')
+            self.delay(0.05)
+        raise RoutingError('The process that ends the temporary block could not be started.')
+
+    def guard(self):
+        """End the hold at its deadline, however long the manager renews it."""
+        for _ in range(40):
+            stream = self.guard_lock()
+            if stream is not None:
+                break
+            self.delay(0.05)
+        else:
+            return
+        pause = 1
+        while True:
+            try:
+                if self.guard_step(stream.close):
+                    return
+                pause = 1
+            except (RoutingError, OSError, UnicodeError) as error:
+                # Whatever failed is tried again: nobody else may be left.
+                print(str(error), file=sys.stderr)
+                pause = min(pause * 2, 30)
+            self.delay(pause)
 
     def redirect_port(self, settings):
         """Offer the TCP redirect only to the core's own, actually bound listener."""
@@ -191,10 +257,13 @@ class Routing(TunPolicyRouting):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('enable', 'disable', 'refresh', 'status'))
+    parser.add_argument('action', choices=('enable', 'disable', 'refresh', 'status', 'hold', 'renew', 'release', 'guard'))
     args = parser.parse_args()
     if not sys.platform.startswith('freebsd') or os.geteuid() != 0:
         raise RoutingError('Native routing requires FreeBSD root.')
+    if args.action == 'guard':
+        Routing(Path('/')).guard()
+        return
     print(json.dumps(Routing(Path('/')).execute(args.action), sort_keys=True))
 
 

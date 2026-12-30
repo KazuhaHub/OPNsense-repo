@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from xml.etree import ElementTree
 import time
 import zlib
@@ -37,6 +38,7 @@ from dns_scope import (DNS_LISTEN, DNS_PORT, DNS_SCOPE_DEFAULT, DNS_SCOPE_FRESH,
                        effective_dns_scope, global_ipv6, interface_ipv6, ipv6_matters, ipv6_restricted,
                        SCENE_INACTIVE_NOTE, SCENE_IPV6_NOTE, reach_verdict, retry_delay, scene_active,
                        scene_chosen)
+from tun_policy_routing import HOLD_SECONDS
 from process_owner import (OwnershipError, REDIRECT_LISTENER, REDIRECT_PORT, core_group,
                            valid_identity, watch_group)
 
@@ -50,7 +52,7 @@ BACKUP_KEYS = ('subscription_url', 'secret', 'device', 'service_enabled', 'trans
                'device_mode', 'device_list', 'capture_interfaces', 'controller', 'tcp_redirect',
                'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group',
                'dns_scene_cn', 'dns_scene_global', 'dns_scene_bootstrap',
-               'sub_auto_update', 'sub_update_hours')
+               'sub_auto_update', 'sub_update_hours', 'exit_block')
 BACKUP_WARNING = 'The operation completed, but the Mihomo configuration backup could not be updated.'
 BACKUP_INTEGRITY_WARNING = ('The saved Mihomo backup checksum does not match. The current local configuration is retained. '
                             'Stop the service and use Repair saved backup to validate and import the edited backup.')
@@ -260,6 +262,28 @@ AUTO_UPDATE_UNCHANGED_LOG = ('Automatic update: the subscription has not changed
 SUB_UPDATE_HOURS = (1, 720)
 SUB_UPDATE_HOURS_DEFAULT = 24
 SUB_UPDATE_KEYS = ('sub_auto_update', 'sub_update_hours')
+# Settings only the manager and its watchdog read: nothing is rendered from
+# them, so changing them alone leaves the core running.
+MANAGER_KEYS = (*SUB_UPDATE_KEYS, 'exit_block')
+# While the manager replaces the core, routing.py blocks what capture was
+# taking instead of letting it out directly (System.hold()).
+HOLD_LOG = 'Mihomo is restarted: captured devices are blocked, not sent out directly, until it is back.'
+HOLD_FAILED_LOG = 'Captured devices could not be blocked for this restart and go out directly until Mihomo is back.'
+EXIT_BLOCK_LOG = 'Mihomo exited: captured devices stay blocked until it is back, as set.'
+BLOCKED_NOTE = 'Captured devices are blocked until Mihomo is back.'
+RELOAD_LOG = 'New configuration loaded into the running core; connections and capture were kept.'
+RELOAD_FAILED_LOG = 'The running core did not take the new configuration; it is restarted instead.'
+RELOAD_TIMEOUT = 30
+# A restart and the rollback after it can take longer than a hold lasts, so it
+# is renewed while the manager works on it, up to a limit no restart needs.
+HOLD_RENEW_SECONDS = 20
+HOLD_RENEWALS = 15
+# What the running core may be given without a restart. Everything else --
+# listeners, the TUN, the controller, how DNS answers -- decides capture or is
+# checked only when the core starts.
+RELOAD_KEYS = frozenset(('proxies', 'proxy-groups', 'proxy-providers', 'rules', 'rule-providers', 'sub-rules', 'hosts'))
+RELOAD_DNS_KEYS = frozenset(('default-nameserver', 'nameserver', 'proxy-server-nameserver', 'direct-nameserver',
+                             'nameserver-policy', 'proxy-server-nameserver-policy', 'fallback', 'fallback-filter'))
 AUTO_UPDATE_LOG = 'Automatic update: the subscription is refreshed every %d hours and one is due.'
 AUTO_UPDATE_FAILED_LOG = 'Automatic update: the refresh could not be queued (%s); the next follows in %d hours.'
 AUTO_UPDATE_STAMP_LOG = ('Automatic update: the time of the attempt could not be recorded, so nothing is fetched '
@@ -879,6 +903,15 @@ def known_devices(run, root=Path('/')):
     devices.sort(key=lambda d: (ipaddress.ip_address(d['address']).version,
                                 ipaddress.ip_address(d['address'])))
     return devices
+
+
+def reloadable(current, wanted):
+    """Whether two rendered configurations differ only in what a running core takes live."""
+    def rest(config, allowed):
+        return {key: value for key, value in config.items() if key not in allowed}
+    dns = [config.get('dns') if isinstance(config.get('dns'), dict) else {} for config in (current, wanted)]
+    return (rest(current, RELOAD_KEYS | {'dns'}) == rest(wanted, RELOAD_KEYS | {'dns'})
+            and rest(dns[0], RELOAD_DNS_KEYS) == rest(dns[1], RELOAD_DNS_KEYS))
 
 
 def routing_settings(settings):
@@ -1948,6 +1981,24 @@ class System:
         except OwnershipError as error:
             raise Error('Exact Mihomo process ownership could not be established; no process was signalled.') from error
 
+    # Whether captured devices are blocked for a restart this process makes:
+    # stopping the core then leaves the block in place.
+    holding = False
+
+    def hold(self):
+        """Block captured devices until release_hold(); whether they are."""
+        self.holding = False
+        value = json.loads(self.routing('hold').stdout)
+        self.holding = isinstance(value, dict) and value.get('held') is True
+        return self.holding
+
+    def renew_hold(self):
+        self.routing('renew')
+
+    def release_hold(self):
+        self.holding = False
+        self.routing('release')
+
     def routing(self, action):
         result = self.run(['/usr/local/bin/python3', ROUTING_HELPER, action], timeout=90, check=False)
         if result.returncode:
@@ -2307,7 +2358,8 @@ class System:
     def stop(self):
         routing_error = None
         try:
-            self.routing('disable')
+            if not self.holding:
+                self.routing('disable')
         except (Error, OSError) as error:
             routing_error = error
         self._ownership(self._core_group().stop)
@@ -2318,7 +2370,8 @@ class System:
     def destroy_tun(self):
         routing_error = None
         try:
-            self.routing('disable')
+            if not self.holding:
+                self.routing('disable')
         except (Error, OSError) as error:
             routing_error = error
         interface = self.run(["/sbin/ifconfig", "tun_mihomo"], check=False)
@@ -3067,6 +3120,8 @@ class Manager:
     def __init__(self, root=Path("/"), system=None, backup_transport=None, proxy_api=None):
         self.root = Path(root)
         self.system = system or System(report=self.core_log)
+        # Inside planned_restart(): a stop is then one half of a restart.
+        self._restarting = False
         self.state = self.path(STATE)
         self.settings_file = self.state / "settings.json"
         self.source_file = self.state / "subscription.yaml"
@@ -3448,7 +3503,7 @@ class Manager:
                     fallback = settings.get(field, [] if field in (*DNS_SERVER_FIELDS, *SCENE_SERVER_FIELDS, 'device_list', 'capture_interfaces') else
                                             'off' if field == 'device_mode'
                                             else False if field in ('tcp_redirect', 'ipv6_clients_restricted',
-                                                                    'sub_auto_update')
+                                                                    'sub_auto_update', 'exit_block')
                                             else SUB_UPDATE_HOURS_DEFAULT if field == 'sub_update_hours'
                                             else DNS_SCOPE_DEFAULT if field == 'dns_scope'
                                             else DNS_SCENE_DEFAULT if field == 'dns_scene'
@@ -3675,11 +3730,11 @@ class Manager:
     def check_settings(self, settings):
         for key in ("transparent", "dns_fallback", "service_enabled", 'router_dns',
                     'dns_override', 'ipv6', 'dns_hijack', 'allow_lan', 'tcp_redirect',
-                    'ipv6_clients_restricted', 'sub_auto_update'):
+                    'ipv6_clients_restricted', 'sub_auto_update', 'exit_block'):
             # A switch newer than its settings file is off until stored.
             if key not in settings and (key in SWITCH_DEFAULTS
                                         or key in ('tcp_redirect', 'ipv6_clients_restricted',
-                                                   'sub_auto_update')):
+                                                   'sub_auto_update', 'exit_block')):
                 continue
             if not isinstance(settings.get(key), bool):
                 raise Error("Service policies must be boolean values.")
@@ -4213,6 +4268,10 @@ class Manager:
         # change for a running one. A start that succeeds removes it, and so
         # does a rollback that stopped with direct DNS restored.
         atomic_write(self.scope_move_file, (json.dumps({'ipv6_reaching': bool(reaching)}) + '\n').encode())
+        with self.planned_restart(settings):
+            return self._move_dns_scope(settings, reaching, previous, failures)
+
+    def _move_dns_scope(self, settings, reaching, previous, failures):
         try:
             self.stop(settings, withdrawal='the DNS scope changed')
             status = self.start(settings, reaching=reaching)
@@ -4348,6 +4407,11 @@ class Manager:
             # A scope change left the service stopped: say so until a start
             # or a stop replaces the record, whatever else this call reports.
             error = stopped + (' ' + error if error else '')
+        blocked = not running and self.capture_blocked()
+        # A stored error is republished, so what it said of the block goes first.
+        error = error.replace(BLOCKED_NOTE, '').strip()
+        if blocked:
+            error = (error + ' ' + BLOCKED_NOTE).strip()
         last = restart['last']
         restart_note = RESTART_NOTE % (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last['time'])),
                                        last['reason']) if last else ''
@@ -4369,7 +4433,7 @@ class Manager:
             with contextlib.suppress(Error, OSError):
                 overrides = switch_overrides(parse_yaml(self.merge_file.read_bytes()))
         status = {"running": running, "transparent": settings["transparent"],
-                  "routing_active": routing_active, "tcp_redirect": tcp_redirect,
+                  "routing_active": routing_active, "capture_blocked": blocked, "tcp_redirect": tcp_redirect,
                   "tcp_redirect_note": redirect_note,
                   "dns_active": dns_active, "dns_scope": dns_scope, "dns_redirect": dns_redirect,
                   "dns_note": dns_note, "dns_fallback": settings["dns_fallback"],
@@ -4671,8 +4735,75 @@ class Manager:
             return (upstreams, False), 'dnssec' if answer else None
         return (upstreams, True), 'kept' if kept else None
 
+    @contextlib.contextmanager
+    def planned_restart(self, settings):
+        """Keep captured devices from going out directly while the core is replaced.
+
+        They are blocked before anything is taken down, so neither their
+        traffic nor their DNS leaves by the ordinary route, and released when
+        the enclosed stop and start are over: into capture again, or, when no
+        core came back, to the ordinary route -- unless the administrator
+        keeps them blocked then too (blocks_after_exit()). A block that cannot
+        be made never stops the restart. Only stop() outside of this, which is
+        one somebody asked for, sends them out directly at once.
+        """
+        hold = getattr(self.system, 'hold', None)
+        if hold is None or self._restarting or not settings.get('transparent'):
+            yield
+            return
+        self._restarting = True
+        over = threading.Event()
+        renewal = threading.Thread(target=self.renew_hold, args=(over,), daemon=True)
+        try:
+            try:
+                if hold():
+                    self.core_log(HOLD_LOG)
+                    renewal.start()
+            except (Error, OSError, ValueError):
+                self.system.holding = False
+                self.core_log(HOLD_FAILED_LOG)
+            yield
+        finally:
+            self._restarting = False
+            over.set()
+            if renewal.ident is not None:
+                renewal.join()
+            if self.system.holding:
+                self.end_hold()
+
+    def renew_hold(self, over):
+        """Renew the hold of a restart until it is over; one that hangs loses it in the end."""
+        for _ in range(HOLD_RENEWALS):
+            if over.wait(HOLD_RENEW_SECONDS):
+                return
+            with contextlib.suppress(Error, OSError):
+                self.system.renew_hold()
+
+    def end_hold(self):
+        with contextlib.suppress(Error, OSError, ValueError):
+            if not self.system.running() and self.blocks_after_exit(self.settings()):
+                # The watchdog renews it from here on.
+                return
+        try:
+            self.system.release_hold()
+        except (Error, OSError, ValueError) as error:
+            # The routing guard ends the block at its deadline.
+            self.core_log(routing_status_error('Ending the block of captured devices failed and will be retried.', error))
+        # What the failed start published still said they were blocked.
+        with contextlib.suppress(Error, OSError, ValueError):
+            if not self.system.running():
+                stored = json.loads(self.status_file.read_bytes())
+                self.publish_status(dns_active=bool(stored.get('dns_active')), error=stored.get('error') or '')
+
+    def blocks_after_exit(self, settings):
+        """Whether captured devices stay blocked while no core runs that should."""
+        return (settings.get('exit_block') is True and settings.get('transparent') is True
+                and not self.restart_blocked(settings))
+
     def stop(self, settings=None, reason=None, withdrawal='the service stopped'):
         settings = settings or self.settings()
+        if not self._restarting:
+            self.system.holding = False
         self.forget_usage()
         # Every stop is meant, so the watchdog must not restart this core, nor
         # make a restart that still waits; a start that follows arms it again.
@@ -4838,9 +4969,8 @@ class Manager:
                     before[path] = None
             running = self.system.running()
             previous = self.settings()
-            try:
-                if running:
-                    self.stop(previous)
+
+            def write():
                 atomic_write(self.config_file, candidate.read_bytes())
                 if subscription:
                     atomic_write(self.source_file, content)
@@ -4848,44 +4978,108 @@ class Manager:
                 if overlay is not None:
                     atomic_write(self.merge_file, yaml.safe_dump(overlay, sort_keys=False, allow_unicode=True).encode())
                 self.record_warnings(data, overlay, settings)
-                if running:
-                    self.start(settings)
-                else:
-                    self.publish_status(settings)
-            except (Error, OSError):
-                # Recovery files must be restored even if a DNS cleanup fails.
-                try:
-                    self.stop(settings)
-                except (Error, OSError):
-                    with contextlib.suppress(Error, OSError):
-                        self.system.stop()
-                for path, original in before.items():
-                    if original is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        os.replace(original, path)
-                if running:
-                    try:
-                        self.system.dns(False, previous)
-                        self.start(previous)
-                    except (Error, OSError):
-                        direct = False
-                        try:
-                            self.system.dns(False, previous)
-                            direct = True
-                        except (Error, OSError):
-                            pass
-                        message = "Rollback restored the files; the service could not restart. " + (
-                            "Direct DNS is active." if direct else "DNS restoration also failed; integration state is retained for recovery.")
-                        self.publish_status(previous, error=message)
-                        raise Error(message) from None
-                raise Error("The change failed. The previous configuration and secret were restored.") from None
+
+            if not (running and self.reload(candidate, previous, settings, write)):
+                with self.planned_restart(previous) if running else contextlib.nullcontext():
+                    self._replace(previous, settings, write, before, running)
         finally:
             candidate.unlink(missing_ok=True)
             for path in backup_dir.iterdir():
                 path.unlink(missing_ok=True)
             backup_dir.rmdir()
         return self._mirrored_result({"applied": True, "proxies": len(data.get("proxies", [])), "rules": len(data["rules"])})
+
+    def reload(self, candidate, previous, settings, write):
+        """Give the running core a new configuration without a restart; False when only a restart will do.
+
+        The core keeps its process, TUN, listeners and connections, so capture
+        never stops. Only a change confined to RELOAD_KEYS qualifies, and only
+        while the settings stay the same. Afterwards the very same core must
+        still run with capture in place; anything else is left to the restart,
+        which also restores the files if it fails.
+        """
+        try:
+            rendered = candidate.read_bytes()
+            if (settings != previous or not self.scope_settled(settings)
+                    or not reloadable(parse_yaml(self.config_file.read_bytes()), parse_yaml(rendered))):
+                return False
+            identify = getattr(self.system, 'core_identity', lambda: None)
+            core = identify()
+            # As for a restart: the selections saved here are replayed after it.
+            self.proxy_tick()
+            self._proxy_api('PUT', '/configs?force=true', {'payload': rendered.decode()}, timeout=RELOAD_TIMEOUT)
+            if not self.system.running() or identify() != core:
+                raise Error('The core exited.')
+            # Only now: an updater that dies before this leaves the old files,
+            # so the next scheduled update finds a change and applies it.
+            write()
+            if settings.get('transparent') and hasattr(self.system, 'routing'):
+                self.system.routing('refresh')
+                if json.loads((self.state / 'routing-state.json').read_bytes()).get('active') is not True:
+                    raise Error('Capture was lost.')
+        except (Error, OSError, ValueError, TypeError, KeyError, AttributeError,
+                http.client.HTTPException):
+            self.core_log(RELOAD_FAILED_LOG)
+            return False
+        if self.selections_file.exists():
+            atomic_write(self.replay_file, b'pending\n')
+        self.proxy_tick()
+        self.core_log(RELOAD_LOG)
+        self._start_or_resume(settings)
+        return True
+
+    def scope_settled(self, settings):
+        """Whether a start would answer DNS for the same devices as the last one did.
+
+        A reload decides no scope, so a change only a start takes up -- DNSSEC
+        switched off again, IPv6 reaching captured devices or leaving them --
+        gets the start it waits for.
+        """
+        stored = json.loads(self.status_file.read_bytes())
+        if self.applied_dns_requested(settings) and not (stored.get('dns_active') or self.unbound_validating()):
+            return False
+        if settings.get('dns_scope') != 'captured' or not ipv6_matters(settings, self.applied_dns_shape() or {}):
+            return True
+        return self.reach_now(settings)[0] is self.observed_ipv6()
+
+    def _replace(self, previous, settings, write, before, running):
+        """Write the new files between a stop and a start, or put everything back."""
+        try:
+            if running:
+                self.stop(previous)
+            write()
+            if running:
+                self.start(settings)
+            else:
+                self.publish_status(settings)
+        except (Error, OSError):
+            # Recovery files must be restored even if a DNS cleanup fails.
+            try:
+                self.stop(settings)
+            except (Error, OSError):
+                with contextlib.suppress(Error, OSError):
+                    self.system.stop()
+            for path, original in before.items():
+                if original is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    os.replace(original, path)
+            if running:
+                try:
+                    self.system.dns(False, previous)
+                    self.start(previous)
+                except (Error, OSError):
+                    direct = False
+                    try:
+                        self.system.dns(False, previous)
+                        direct = True
+                    except (Error, OSError):
+                        pass
+                    message = "Rollback restored the files; the service could not restart. " + (
+                        "Direct DNS is active." if direct else "DNS restoration also failed; integration state is retained for recovery.")
+                    self.publish_status(previous, error=message)
+                    raise Error(message) from None
+            raise Error("The change failed. The previous configuration and secret were restored.") from None
 
     def set_policy(self, enabled):
         settings = self.settings()
@@ -5324,6 +5518,13 @@ class Manager:
         record.update(attempts=attempts, pending=None)
         self.write_restart_record(record)
         self.core_log(RESTART_ATTEMPT_LOG % (len(attempts), RESTART_BUDGET))
+        settings = {}
+        with contextlib.suppress(Error):
+            settings = self.settings()
+        with self.planned_restart(settings):
+            return self._restart_core(reason, stop)
+
+    def _restart_core(self, reason, stop):
         try:
             if stop is not None:
                 # The new core replays the proxy selections saved here.
@@ -5549,6 +5750,9 @@ class Manager:
         # The memory guard and the status share one reading of the core's
         # usage per tick (core_usage()).
         self._tick_usage = []
+        if not self._restarting:
+            # Another process may have ended the block this one last made.
+            self.system.holding = False
         try:
             return self._guarded_tick()
         finally:
@@ -5572,6 +5776,7 @@ class Manager:
                 # As in _watchdog_tick: an unfinished scope change may have
                 # written the forward zone before any status said so.
                 active = active or self.scope_move_file.exists()
+                self.hold_after_exit(settings)
                 try:
                     with self.dns_redirect_logged('Mihomo exited'):
                         self.system.destroy_tun()
@@ -5629,6 +5834,31 @@ class Manager:
         atomic_write(self.status_file, json.dumps(result).encode(), 0o644)
         return result
 
+    def hold_after_exit(self, settings):
+        """Block captured devices, or keep them blocked, while an exited core is away, if the settings say so."""
+        hold = getattr(self.system, 'hold', None)
+        if hold is None:
+            return False
+        self.system.holding = False
+        if self.blocks_after_exit(settings):
+            before = self.capture_blocked()
+            try:
+                if hold() and not before:
+                    self.core_log(EXIT_BLOCK_LOG)
+            except (Error, OSError, ValueError):
+                self.system.holding = False
+                self.core_log(HOLD_FAILED_LOG)
+        return self.system.holding
+
+    def capture_blocked(self):
+        """Whether the routing record says captured devices are blocked."""
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+            routing = json.loads((self.state / 'routing-state.json').read_bytes())
+            # A deadline in the past, or from before a reboot, blocks nothing.
+            return (routing.get('active') is not True and routing.get('hold') is not None
+                    and 0 < routing['hold']['until'] - time.monotonic() <= HOLD_SECONDS)
+        return False
+
     def _watchdog_tick(self):
         settings = self.settings()
         try:
@@ -5643,6 +5873,7 @@ class Manager:
             if interrupted:
                 active = True
             routing_error = ''
+            blocked = self.hold_after_exit(settings)
             try:
                 # Whatever dns_fallback says: the redirect is withdrawn with
                 # capture, so captured devices return to the router DNS.
@@ -5675,7 +5906,7 @@ class Manager:
             if restored:
                 restart = self.restart_record()
                 return self.publish_status(settings, error=routing_error or (
-                    'Direct DNS was restored.' if self.stopped_reason() else
+                    'Direct DNS was restored.' if self.stopped_reason() or blocked else
                     # The restart notice already says that Mihomo stopped.
                     'Direct DNS and routing were restored automatically.'
                     if restart['pending'] is not None or restart['paused'] else
@@ -5799,7 +6030,12 @@ class Manager:
                     with contextlib.suppress(OSError):
                         self.disarm_restart()
                     self.system.stop_watch()
-                    self.system.stop()
+                    settings = {}
+                    with contextlib.suppress(Error):
+                        settings = self.settings()
+                    with self.planned_restart(settings):
+                        self.system.stop()
+                        return self.dispatch(action, argument)
             self._restore_for_start()
         mutation = action not in {'status', 'devices', 'clear-log', 'clear-sub-log', 'queue-update'}
         if mutation and action not in {'init', 'restore-cron', 'stop', 'suspend', 'remove', 'start', 'restart', 'boot'}:
@@ -5853,7 +6089,7 @@ class Manager:
                         'device_mode', 'device_list', 'capture_interfaces', 'mixed_port', 'socks_port',
                         'allow_lan', 'bind_address', 'tun_stack', 'tun_mtu', 'tcp_redirect',
                         'ipv6_clients_restricted', 'dns_scene', 'dns_scene_group', *SCENE_SERVER_FIELDS,
-                        *DNS_SERVER_FIELDS, 'sub_auto_update', 'sub_update_hours'):
+                        *DNS_SERVER_FIELDS, 'sub_auto_update', 'sub_update_hours', 'exit_block'):
                 if key in value:
                     settings[key] = value[key]
             # Only a post that states the scene or a switch beside it decides
@@ -5875,14 +6111,15 @@ class Manager:
 
             def schedule(source):
                 return (source.get('sub_auto_update') is True,
-                        source.get('sub_update_hours', SUB_UPDATE_HOURS_DEFAULT))
-            # A store from before the schedule existed holds neither key, and
-            # the page then posts "off, 24 hours": that is no change.
+                        source.get('sub_update_hours', SUB_UPDATE_HOURS_DEFAULT),
+                        source.get('exit_block') is True)
+            # A store from before these keys existed holds none, and the page
+            # then posts "off, 24 hours, off": that is no change.
             if (schedule(settings) != schedule(stored)
                     and all(settings.get(key) == stored.get(key)
-                            for key in settings.keys() | stored.keys() if key not in SUB_UPDATE_KEYS)):
-                # Only the schedule changed, which the watchdog reads from the
-                # settings every tick: nothing is rendered from it, so the
+                            for key in settings.keys() | stored.keys() if key not in MANAGER_KEYS)):
+                # Only what the watchdog reads from the settings every tick
+                # changed: nothing is rendered from it, so the
                 # core and its connections are left running.
                 self.write_settings(settings)
                 return self._mirrored_result({'applied': False,
@@ -5924,15 +6161,19 @@ class Manager:
                 # newwanip runs this with nobody watching, and here the core
                 # runs: a stop and start that leaves it down is restarted.
                 try:
-                    if self.system.running():
-                        self.stop(settings)
-                    return self._start_or_resume(settings)
+                    with self.planned_restart(settings):
+                        if self.system.running():
+                            self.stop(settings)
+                        return self._start_or_resume(settings)
                 except (Error, OSError, ValueError, TypeError, KeyError) as error:
                     self.restart_failed_cycle(settings, RESTART_CYCLE_WAN, error)
                     raise
-            if action == "restart" and self.system.running():
-                self.stop(settings)
-            return self._start_or_resume(settings)
+            if action != "restart" and self.system.running():
+                return self._start_or_resume(settings)
+            with self.planned_restart(settings):
+                if self.system.running():
+                    self.stop(settings)
+                return self._start_or_resume(settings)
         if action == "status":
             try:
                 status = json.loads(self.status_file.read_bytes())
