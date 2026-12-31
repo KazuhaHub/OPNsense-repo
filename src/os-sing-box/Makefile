@@ -1,5 +1,5 @@
 PKG_NAME?=	os-sing-box
-VERSION?=	1.1.7
+VERSION?=	1.1.8
 ABI?=		native
 
 .PHONY: package install clean
