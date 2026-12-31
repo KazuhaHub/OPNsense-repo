@@ -18,6 +18,9 @@ desc="Kazuha Hub Wi-Fi RADIUS"
 
 load_rc_config "$name"
 : "${kazuhahub_wifiradiusproxy_enable:=NO}"
+# The default rc.subr applies itself, but only once run_rc_command runs; the stop
+# hook at the end of this file looks for the daemon before that.
+: "${kazuhahub_wifiradiusproxy_svcj:=${svcj_all_enable:-NO}}"
 
 kazuhahub_wifiradiusproxy_dir="/usr/local/etc/kazuhahub-wifi-radius-proxy"
 kazuhahub_wifiradiusproxy_check="/usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy/check.sh"
@@ -27,11 +30,28 @@ command="/usr/local/sbin/radiusd"
 command_args="-d ${kazuhahub_wifiradiusproxy_dir} -n radiusd"
 pidfile="/var/run/kazuhahub-wifi-radius-proxy/radiusd.pid"
 required_files="${kazuhahub_wifiradiusproxy_dir}/radiusd.conf"
-extra_commands="reload"
+extra_commands="reload recover"
 sig_reload="HUP"
 start_precmd="kazuhahub_wifiradiusproxy_prestart"
 reload_precmd="kazuhahub_wifiradiusproxy_prereload"
 stop_postcmd="kazuhahub_wifiradiusproxy_poststop"
+recover_cmd="kazuhahub_wifiradiusproxy_recover"
+
+# The daemon removes its PID file when it is stopped, so a PID file that names no
+# live radiusd means that it crashed or was killed.
+kazuhahub_wifiradiusproxy_crashed()
+{
+    [ -e "${pidfile}" ] && [ -z "$(check_pidfile "${pidfile}" "${command}")" ]
+}
+
+# The daemon does not start while the PID file of a crashed one is still there.
+kazuhahub_wifiradiusproxy_clear_stale_pid()
+{
+    if kazuhahub_wifiradiusproxy_crashed; then
+        rm -f "${pidfile}"
+        _cleared=yes
+    fi
+}
 
 # The addresses the generated configuration listens on.
 kazuhahub_wifiradiusproxy_addresses()
@@ -88,7 +108,14 @@ kazuhahub_wifiradiusproxy_prestart()
     # The check refuses a configuration with no usable listen interface, central
     # server or access point, and records why.
     /bin/sh "${kazuhahub_wifiradiusproxy_check}" start || return 1
-    kazuhahub_wifiradiusproxy_wait_addresses
+    kazuhahub_wifiradiusproxy_wait_addresses || return 1
+    # The checks above take a while: a stop or a start by hand in the meantime wins.
+    if [ -n "${_recovering:-}" ] && ! kazuhahub_wifiradiusproxy_crashed; then
+        warn "not restarted: the service was stopped or started in the meantime."
+        return 1
+    fi
+    # Last, so that after a refused start the periodic check still sees the crash and tries again.
+    kazuhahub_wifiradiusproxy_clear_stale_pid
 }
 
 kazuhahub_wifiradiusproxy_prereload()
@@ -100,6 +127,33 @@ kazuhahub_wifiradiusproxy_prereload()
 kazuhahub_wifiradiusproxy_poststop()
 {
     rm -f /var/run/kazuhahub-wifi-radius-proxy/radiusd.sock
+    kazuhahub_wifiradiusproxy_clear_stale_pid
 }
+
+# Run by cron: start the service again after a crash. It does nothing while the
+# service runs, is disabled (rc.subr checks that first) or was stopped on
+# purpose, which leaves no PID file.
+kazuhahub_wifiradiusproxy_recover()
+{
+    kazuhahub_wifiradiusproxy_crashed || return 0
+    warn "the daemon is gone without having been stopped; starting it again."
+    _recovering=yes
+    _cleared=""
+    run_rc_command quietstart && return 0
+    # The checks passed but the daemon did not come up, for example because the
+    # port was taken: leave an empty PID file, so the next check tries again.
+    if [ -n "${_cleared}" ] && [ ! -e "${pidfile}" ]; then
+        : > "${pidfile}"
+    fi
+    return 1
+}
+
+# rc.subr skips the stop hooks when nothing runs, but a stop after a crash must
+# still count as one, or the periodic check would start the service again.
+case "$1" in
+*stop)
+    kazuhahub_wifiradiusproxy_clear_stale_pid
+    ;;
+esac
 
 run_rc_command "$1"

@@ -581,7 +581,8 @@ class RcScriptTests(FakeRoot):
         source = RC.read_text()
         source = source.replace('. /etc/rc.subr', '''load_rc_config() { :; }
 warn() { echo "warn: $*" >&2; }
-run_rc_command() { case "$1" in prestart) kazuhahub_wifiradiusproxy_prestart ;; prereload) kazuhahub_wifiradiusproxy_prereload ;; poststop) kazuhahub_wifiradiusproxy_poststop ;; esac; }''')
+check_pidfile() { [ "$(cat "$1")" != "${STUB_LIVE_PID:-}" ] || echo "$STUB_LIVE_PID"; }
+run_rc_command() { case "$1" in quietstart) kazuhahub_wifiradiusproxy_prestart && [ "${STUB_LAUNCH_FAIL:-0}" = 0 ] && echo launched >> "$STUB_EVENTS" ;; quietrecover) "$recover_cmd" ;; prestart) kazuhahub_wifiradiusproxy_prestart ;; prereload) kazuhahub_wifiradiusproxy_prereload ;; poststop) kazuhahub_wifiradiusproxy_poststop ;; esac; }''')
         source = rewrite(source, self.root)
         self.script = self.base / 'rc'
         self.script.write_text(source)
@@ -682,6 +683,78 @@ echo "	inet 192.0.2.1 netmask 0xffffff00"
         socket.write_text('')
         self.assertEqual(self.run_rc('poststop').returncode, 0)
         self.assertFalse(socket.exists())
+
+    def pid_file(self, content='4242\n'):
+        path = self.root / 'var/run/kazuhahub-wifi-radius-proxy/radiusd.pid'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        return path
+
+    def test_a_start_removes_the_pid_file_of_a_dead_daemon_only(self):
+        for content in ['4242\n', '']:
+            with self.subTest(content=content):
+                pid_file = self.pid_file(content)
+                self.assertEqual(self.run_rc('prestart').returncode, 0)
+                self.assertFalse(pid_file.exists())
+        pid_file = self.pid_file()
+        self.assertEqual(self.run_rc('prestart', STUB_LIVE_PID='4242').returncode, 0)
+        self.assertEqual(pid_file.read_text(), '4242\n')
+
+    def test_a_refused_start_keeps_the_trace_of_the_crash_for_the_next_check(self):
+        pid_file = self.pid_file()
+        for refusal in [{'STUB_CONFLICT': 'x'}, {'STUB_CHECK_FAIL': '1'}, {'STUB_ADDRESSES': '192.0.2.1'}]:
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.run_rc('quietrecover', **refusal).returncode, 1)
+                self.assertTrue(pid_file.exists())
+        self.assertNotIn('launched', self.lines())
+
+    def test_the_crash_check_starts_a_daemon_that_died(self):
+        pid_file = self.pid_file()
+        result = self.run_rc('quietrecover')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('starting it again', result.stderr)
+        self.assertIn('launched', self.lines())
+        self.assertFalse(pid_file.exists())
+
+    def test_a_daemon_that_does_not_come_up_is_tried_again_by_the_next_check(self):
+        pid_file = self.pid_file()
+        self.assertEqual(self.run_rc('quietrecover', STUB_LAUNCH_FAIL='1').returncode, 1)
+        self.assertTrue(pid_file.exists())
+        self.assertNotIn('launched', self.lines())
+        self.assertEqual(self.run_rc('quietrecover').returncode, 0)
+        self.assertIn('launched', self.lines())
+        self.assertFalse(pid_file.exists())
+
+    def test_the_crash_check_leaves_a_running_or_a_stopped_service_alone(self):
+        # Stopped on purpose: the daemon removed its PID file.
+        result = self.run_rc('quietrecover')
+        self.assertEqual((result.returncode, result.stderr, self.lines()), (0, '', []))
+        self.pid_file()
+        result = self.run_rc('quietrecover', STUB_LIVE_PID='4242')
+        self.assertEqual((result.returncode, result.stderr, self.lines()), (0, '', []))
+
+    def test_a_stop_after_a_crash_counts_as_a_stop(self):
+        for action in ['stop', 'onestop', 'faststop', 'poststop']:
+            with self.subTest(action=action):
+                pid_file = self.pid_file()
+                self.run_rc(action)
+                self.assertFalse(pid_file.exists())
+                self.run_rc('quietrecover')
+                self.assertNotIn('launched', self.lines())
+        pid_file = self.pid_file()
+        self.run_rc('onestop', STUB_LIVE_PID='4242')
+        self.assertTrue(pid_file.exists())
+
+    def test_a_stop_or_a_start_during_the_recovery_wins(self):
+        pid_file = self.pid_file()
+        for change in ['rm -f "$STUB_PID_FILE"', 'echo 777 > "$STUB_PID_FILE"']:
+            with self.subTest(change=change):
+                self.pid_file()
+                self.configctl.write_text('#!/bin/sh\n' + change + '\n')
+                result = self.run_rc('quietrecover', STUB_PID_FILE=str(pid_file), STUB_LIVE_PID='777')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('stopped or started in the meantime', result.stderr)
+                self.assertNotIn('launched', self.lines())
 
     def test_the_rc_script_never_touches_the_stock_service_setting(self):
         # Comments may name the stock service; the commands never do.

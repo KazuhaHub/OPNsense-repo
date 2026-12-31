@@ -561,12 +561,49 @@ expect 'a stopped service reports no central servers' \
     "configctl kazuhahubwifiradiusproxy homeservers | grep -q '\"status\":\"stopped\"'"
 expect 'the service restarts through configd' "[ \"\$(configctl kazuhahubwifiradiusproxy restart)\" = OK ] && sleep 2 && configctl kazuhahubwifiradiusproxy status | grep -q 'is running'"
 
+# --- crash recovery -------------------------------------------------------------
+PROXY_PID=/var/run/kazuhahub-wifi-radius-proxy/radiusd.pid
+RECOVER='service kazuhahub_wifiradiusproxy quietrecover'
+RUNNING='configctl kazuhahubwifiradiusproxy status | grep -q "is running"'
+crash() { kill -SEGV "$(cat $PROXY_PID)"; sleep 2; }
+expect 'the crash check is scheduled in the crontab' "grep -q '$RECOVER' /var/cron/tabs/root"
+# From here on only this script runs the check; the cron job would interfere.
+crontab -l | grep -v quietrecover > "$W/crontab" && crontab "$W/crontab"
+PID_LIVE="$(cat $PROXY_PID)"
+expect 'the crash check leaves a running daemon alone' "$RECOVER && [ \"\$(cat $PROXY_PID)\" = '$PID_LIVE' ]"
+crash
+expect 'a crash leaves the PID file of the dead daemon behind' "[ -e $PROXY_PID ] && ! $RUNNING"
+expect 'a start after a crash succeeds' "[ \"\$(configctl kazuhahubwifiradiusproxy start)\" = OK ] && sleep 2 && $RUNNING"
+crash
+expect 'the crash check starts a crashed daemon again' "$RECOVER; sleep 2; $RUNNING"
+crash
+configctl kazuhahubwifiradiusproxy stop >/dev/null
+expect 'a service stopped after a crash stays stopped' "$RECOVER; sleep 2; [ ! -e $PROXY_PID ] && ! $RUNNING"
+configctl kazuhahubwifiradiusproxy start >/dev/null; sleep 2
+configctl kazuhahubwifiradiusproxy stop >/dev/null
+expect 'a service stopped while it ran stays stopped' "$RECOVER; sleep 2; ! $RUNNING"
+configctl kazuhahubwifiradiusproxy start >/dev/null; sleep 2
+crash
+sed -i '' 's/"YES"/"NO"/' /etc/rc.conf.d/kazuhahub_wifiradiusproxy
+expect 'a disabled service is not started after a crash' "$RECOVER; sleep 2; ! $RUNNING"
+configctl template reload OPNsense/KazuhaHubWifiRadiusProxy >/dev/null
+expect 'enabled again, the crashed service comes back' "$RECOVER; sleep 2; $RUNNING"
+crash
+nc -u -l 10.0.0.1 1812 >/dev/null 2>&1 &
+NC_PID=$!
+sleep 1
+refuse 'the crash check fails while the port is taken' "$RECOVER"
+kill "$NC_PID"
+expect 'once the port is free the next check starts the daemon' "$RECOVER; sleep 2; $RUNNING"
+configctl cron restart >/dev/null
+expect 'the crash check is back in the crontab' "grep -q '$RECOVER' /var/cron/tabs/root"
+
 # --- deinstall with the service running ---------------------------------------
 kill "$(cat "$W/central2/run/radiusd.pid")" 2>/dev/null
 pkg delete -y os-kazuhahub-wifi-radius-proxy > "$W/deinstall.out" 2>&1
 expect 'deinstall removes the package' '! pkg info -e os-kazuhahub-wifi-radius-proxy'
 expect 'deinstall leaves nothing running' '! pgrep -x radiusd'
-expect 'deinstall drops the certificate sync from the crontab' "! grep -q 'kazuhahubwifiradiusproxy certsync' /var/cron/tabs/root"
+expect 'deinstall drops the certificate sync and the crash check from the crontab' "! grep -q -e 'kazuhahubwifiradiusproxy certsync' -e 'kazuhahub_wifiradiusproxy quietrecover' /var/cron/tabs/root"
 for path in $CONF /var/db/kazuhahub-wifi-radius-proxy /var/run/kazuhahub-wifi-radius-proxy /var/log/kazuhahub-wifi-radius-proxy /etc/rc.conf.d/kazuhahub_wifiradiusproxy \
         /usr/local/etc/rc.d/kazuhahub_wifiradiusproxy /usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy \
         /usr/local/opnsense/service/templates/OPNsense/KazuhaHubWifiRadiusProxy /usr/local/opnsense/mvc/app/models/OPNsense/KazuhaHubWifiRadiusProxy; do

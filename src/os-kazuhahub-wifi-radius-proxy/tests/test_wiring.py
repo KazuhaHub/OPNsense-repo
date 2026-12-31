@@ -115,7 +115,7 @@ class ServiceTests(unittest.TestCase):
         rc = RC.read_text()
         for line in ['# PROVIDE: kazuhahub_wifiradiusproxy', '# REQUIRE: NETWORKING', '# KEYWORD: shutdown',
                      'name="kazuhahub_wifiradiusproxy"', 'rcvar="kazuhahub_wifiradiusproxy_enable"',
-                     ': "${kazuhahub_wifiradiusproxy_enable:=NO}"', 'extra_commands="reload"', 'sig_reload="HUP"']:
+                     ': "${kazuhahub_wifiradiusproxy_enable:=NO}"', 'extra_commands="reload recover"', 'recover_cmd="kazuhahub_wifiradiusproxy_recover"', 'sig_reload="HUP"']:
             self.assertIn(line, rc)
         self.assertIn('command="/usr/local/sbin/radiusd"', rc)
         self.assertIn('command_args="-d ${kazuhahub_wifiradiusproxy_dir} -n radiusd"', rc)
@@ -127,6 +127,8 @@ class ServiceTests(unittest.TestCase):
         for verb in ['restart', 'start', 'stop']:
             self.assertIn("'%s' => ['kazuhahubwifiradiusproxy %s']" % (verb, verb), inc)
         self.assertIn("config_read_array('OPNsense', 'kazuhahubwifiradiusproxy', 'general', false)", inc)
+        # The quiet prefix keeps the crash check of a disabled service silent; a one or force prefix would start it.
+        self.assertIn("['/usr/sbin/service kazuhahub_wifiradiusproxy quietrecover 2>&1', '*/5']", inc)
         targets = (TEMPLATES / '+TARGETS').read_text()
         self.assertIn('rc.conf.d:/etc/rc.conf.d/kazuhahub_wifiradiusproxy', targets)
         self.assertIn('kazuhahub_wifiradiusproxy_enable', (TEMPLATES / 'rc.conf.d').read_text())

@@ -192,6 +192,10 @@ the generated configuration and restarts the service when it is enabled.
   because it is one place that every start path goes through.
 - **Refusals reach the status page.** Every refusal of the rc script (conflicts, no usable interface, central server
   or access point, a listen address that is not configured) is written to the last check result.
+- **Recovery after a crash.** radiusd removes its PID file when it is stopped, so a PID file without a live radiusd means
+  that it crashed or was killed. A start removes such a stale file, which would otherwise make radiusd refuse to start, and
+  every 5 minutes cron runs `service kazuhahub_wifiradiusproxy quietrecover`, which starts the service again in that case
+  only and logs it to the system log. A service that was stopped, also after the crash, or is disabled stays down.
 - **Source address toward the central servers.** The proxy requests use FreeRADIUS's ephemeral wildcard UDP socket
   on a random high port. It is not a listener: no `listen` section opens it, it only sends to the configured
   central servers and receives their answers, and the lifecycle check asserts that it is the only wildcard socket
