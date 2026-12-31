@@ -420,6 +420,15 @@ class IntendedStopTests(RecoveryCase):
 class FailedCycleTests(RecoveryCase):
     """A stop and start nobody asked for, whose start fails, leaves a core nobody meant to be down."""
 
+    def setUp(self):
+        super().setUp()
+        # These are about the restart a refused reload leads to.
+        self.manager.reload = lambda *args: False
+
+    def logged(self, since):
+        # What every such restart says first is covered by test_no_leak.py.
+        return [line for line in super().logged(since) if line != m.HOLD_LOG]
+
     def assertRestartedLikeAnExit(self, reason, lines, forwarded=True):
         """The failure planned the first restart 10 seconds out, and the watchdog makes it."""
         self.assertFalse(self.system.alive)
@@ -638,7 +647,7 @@ class MemoryGuardTests(RecoveryCase):
         reason = 'memory use 2.1 GB above the restart limit of 2.0 GB'
         self.assertEqual(reason, status['last_restart']['reason'])
         self.assertEqual([m.MEMORY_RESTART_LOG % ('2.1 GB', '2.0 GB'), m.RESTART_ATTEMPT_LOG % (1, 3),
-                          m.RESTART_DONE_LOG], self.logged(lines))
+                          m.HOLD_LOG, m.RESTART_DONE_LOG], self.logged(lines))
         # A core at the limit itself is left alone.
         self.system.resident = 2 * GIB
         self.system.events.clear()

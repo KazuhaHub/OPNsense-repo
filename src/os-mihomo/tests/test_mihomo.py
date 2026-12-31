@@ -174,6 +174,7 @@ class StateTests(unittest.TestCase):
         self.manager.dispatch('enable-transparent')
         before = self.snapshot()
         self.system.fail_start = 2
+        self.manager.reload = lambda *args: False
         with self.assertRaises(m.Error): self.manager.apply(SUBSCRIPTION)
         self.assertEqual(before, self.snapshot())
         self.assertFalse(self.system.alive)
@@ -425,6 +426,7 @@ class StateTests(unittest.TestCase):
         dot.parent.mkdir(parents=True, exist_ok=True)
         dot.write_text('forward-addr: 1.1.1.1@853\n')
         self.unbound(False)
+        self.manager.reload = lambda *args: False
         self.manager.apply(SUBSCRIPTION)
         for scope in m.DNS_SCOPES:
             for dnssec in (False, True):
@@ -887,6 +889,8 @@ class DnsScopeTests(unittest.TestCase):
         dot.parent.mkdir(parents=True, exist_ok=True)
         dot.write_text('forward-addr: 1.1.1.1@853\n')
         self.activate('captured')
+        # The scope is decided by a start.
+        self.manager.reload = lambda *args: False
         for scope in m.DNS_SCOPES:
             for router_dns in (False, True):
                 for dnssec in (False, True):

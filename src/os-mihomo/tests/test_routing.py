@@ -109,12 +109,12 @@ class Kernel:
         elif args == ['/sbin/ifconfig', m.TUN]:
             output = b'tun_mihomo: flags=8043\n inet 198.18.0.1 netmask 0xfffffffc\n inet6 fdfe:dcba:9876::1 prefixlen 126\n'
         elif args == ['/sbin/pfctl', '-a', '*', '-sr']:
-            rules = [line for line in self.anchor.splitlines() if line.startswith('match ')]
+            rules = [line for line in self.anchor.splitlines() if line.startswith(('match ', 'block '))]
             output = (('anchor "mihomo" all {\n' + '\n'.join(rules) + '\n}\n')
                       if rules else '').encode()
         elif args[:4] == ['/sbin/pfctl', '-a', m.ANCHOR, '-sr']:
             # Real pfctl -sr omits table definitions.
-            output = ('\n'.join(line for line in self.anchor.splitlines() if line.startswith('match '))).encode()
+            output = ('\n'.join(line for line in self.anchor.splitlines() if line.startswith(('match ', 'block ')))).encode()
         elif args == ['/sbin/pfctl', '-sn']:
             output = b'nat-anchor "acme-client/*" all\nrdr-anchor "acme-client/*" all\n'
             if self.hooked:
@@ -172,7 +172,8 @@ class Kernel:
             assert args[2] in ('add', 'delete') and args[3] == '-fib', args
             fib, destination = int(args[4]), args[7]
             value = route(destination, 'interface' if '-iface' in args else args[8],
-                          args[args.index('-iface') + 1] if '-iface' in args else args[args.index('-ifp') + 1])
+                          args[args.index('-iface') + 1] if '-iface' in args else args[args.index('-ifp') + 1],
+                          'USB' if '-blackhole' in args else 'US')
             key = m.route_key(value)
             if args[2] == 'delete':
                 del self.tables[fib][key]
@@ -1205,6 +1206,9 @@ class RoutingTests(unittest.TestCase):
         for scope in (None, 'all', 'off'):
             with self.subTest(scope=scope):
                 self.setUp()
+                # The hold adds one look at the states when capture arms, for
+                # connections opened directly before (test_no_leak.py).
+                self.routing.HOLD = False
                 if scope is not None:
                     self.settings['dns_scope'] = scope
                     self.config['dns'].update(listen='127.0.0.1:1053')

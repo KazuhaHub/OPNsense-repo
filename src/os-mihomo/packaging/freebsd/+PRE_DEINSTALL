@@ -1,8 +1,15 @@
 #!/bin/sh
 set -eu
-control=/usr/local/opnsense/scripts/mihomo/mihomo.py
+scripts=/usr/local/opnsense/scripts/mihomo
+action=remove
 if [ -n "${PKG_UPGRADE+x}" ]; then
-    /usr/local/bin/python3 "$control" suspend
-else
-    /usr/local/bin/python3 "$control" remove
+    action=suspend
 fi
+status=0
+/usr/local/bin/python3 "$scripts/mihomo.py" "$action" || status=$?
+if [ "$status" -ne 0 ]; then
+    # pkg goes on without the manager, so the block a restart puts on captured
+    # devices must not wait for its deadline.
+    /usr/local/bin/python3 "$scripts/routing.py" disable >/dev/null || true
+fi
+exit "$status"
