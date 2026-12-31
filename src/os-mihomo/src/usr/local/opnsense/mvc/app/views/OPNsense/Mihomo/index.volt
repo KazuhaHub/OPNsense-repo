@@ -839,7 +839,7 @@ $(function () {
                     <td><input type="checkbox" id="exit_block">
                         <div class="hidden" data-for="help_for_exitblock">
                             {{ lang._('Default off: when Mihomo exits unexpectedly, captured devices go out directly until it is back. Turn this on to block their Internet access instead, and their queries to the router DNS where Mihomo answers those, for as long as it is away, even when it is no longer restarted automatically. Local networks and this router stay reachable. An explicit Stop always sends them out directly.') }}<br>
-                            {{ lang._('Restarts Mihomo makes itself, for new settings, a WAN change or an update the running core cannot take, always block captured devices until it is back, at most for a minute each, whatever is chosen here.') }}
+                            {{ lang._('Restarts Mihomo makes itself, for new settings, a WAN change or an update the running core cannot take, always block captured devices until it is back, for about six minutes at most, whatever is chosen here.') }}
                         </div>
                     </td>
                 </tr>

@@ -627,6 +627,7 @@ class PlannedRestartTests(RecoveryCase):
         self.assert_never_direct()
 
     def test_a_long_restart_renews_its_hold_up_to_a_limit(self):
+        others = set(threading.enumerate())
         with mock.patch.object(m, 'HOLD_RENEW_SECONDS', 0.001), mock.patch.object(m, 'HOLD_RENEWALS', 4):
             with self.manager.planned_restart(self.manager.settings()):
                 deadline = time.monotonic() + 5
@@ -635,7 +636,7 @@ class PlannedRestartTests(RecoveryCase):
                 time.sleep(0.05)
         self.assertEqual(4, self.system.events.count('renew'))
         self.assertLess(self.system.events.index('renew'), self.system.events.index('release'))
-        self.assertEqual(1, threading.active_count())
+        self.assertEqual(set(), set(threading.enumerate()) - others)
 
     def test_an_updater_killed_after_the_reload_leaves_the_old_files(self):
         before = self.manager.config_file.read_bytes(), self.manager.source_file.read_bytes()

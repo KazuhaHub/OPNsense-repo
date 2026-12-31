@@ -76,7 +76,8 @@ function mihomo_routing_context(iterable $mapping, array $lines): array
 function mihomo_firewall(\OPNsense\Firewall\Plugin $fw)
 {
     /* Source selection must not pass packets around the administrator's
-       filtering rules. The runtime anchor contains only non-quick matches. */
+       filtering rules. The runtime anchor contains only non-quick matches,
+       and, while a restart is held, quick blocks of DNS to this router. */
     $fw->registerAnchor('mihomo', 'fw', 1, 'head', false);
     /* With TCP redirection on, the same anchor also holds rdr rules sending
        selected IPv4 TCP to the core's loopback listener, and with the DNS
