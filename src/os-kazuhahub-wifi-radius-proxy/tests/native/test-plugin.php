@@ -42,7 +42,8 @@ check(kazuhahubwifiradiusproxy_services() === [[
 foreach ([null, ['enabled' => '0'], ['enabled' => '1']] as $setting) {
     check(kazuhahubwifiradiusproxy_cron() === [['autocron' => ['/usr/local/sbin/configctl -d kazuhahubwifiradiusproxy certsync', '23', '*/6']],
         ['autocron' => ['/bin/sh /usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy/keep_installed.sh once', '41']],
-        ['autocron' => ['/usr/local/bin/php /usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy/takeover.php apply', '43']]],
-        'The certificate sync or the automatic-flag schedule changed.');
+        ['autocron' => ['/usr/local/bin/php /usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy/takeover.php apply', '43']],
+        ['autocron' => ['/usr/sbin/service kazuhahub_wifiradiusproxy quietrecover 2>&1', '*/5']]],
+        'The certificate sync, the automatic-flag or the crash check schedule changed.');
 }
-echo "Kazuha Hub Wi-Fi RADIUS plugin registration passed: enabled only, rc and configd names, the 6-hourly sync.\n";
+echo "Kazuha Hub Wi-Fi RADIUS plugin registration passed: enabled only, rc and configd names, the 6-hourly sync, the crash check.\n";

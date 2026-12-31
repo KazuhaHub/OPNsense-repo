@@ -37,7 +37,8 @@ function kazuhahubwifiradiusproxy_services()
 }
 
 /* The certificate sync runs every 6 hours and does nothing while the service or the sync is off; the
-   automatic-flag check runs hourly and does nothing once the flag is clear. */
+   automatic-flag check runs hourly and does nothing once the flag is clear. The crash check runs every 5
+   minutes and only starts an enabled service whose daemon died without having been stopped. */
 function kazuhahubwifiradiusproxy_cron()
 {
     $jobs = [];
@@ -47,6 +48,7 @@ function kazuhahubwifiradiusproxy_cron()
     $jobs[]['autocron'] = ['/bin/sh /usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy/keep_installed.sh once', '41'];
     /* Settings of a former name that came back with a restored config.xml are moved over. */
     $jobs[]['autocron'] = ['/usr/local/bin/php /usr/local/opnsense/scripts/kazuhahub-wifi-radius-proxy/takeover.php apply', '43'];
+    $jobs[]['autocron'] = ['/usr/sbin/service kazuhahub_wifiradiusproxy quietrecover 2>&1', '*/5'];
 
     return $jobs;
 }
